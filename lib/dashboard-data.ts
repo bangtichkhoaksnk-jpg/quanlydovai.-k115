@@ -97,7 +97,7 @@ export async function readDashboard(fetchPage:(query:string)=>Promise<Batch>,scr
 export async function fetchScreen(screen:string,day:string,signal:AbortSignal,period?:{from:string,to:string}){
   const compact=screen==='live'||screen==='changes';
   const params=new URLSearchParams({v:compact?'4':'3',screen,day});
-  if(screen==='reports' && period)params.set('summary','1');
+  if(screen==='reports' && period){params.set('summary','1');params.set('reportVersion','2')}
   if(period){params.set('from',period.from);params.set('to',period.to)}
   const res=await fetch('/api/data?'+params,{credentials:'same-origin',cache:'no-store',signal});
   if(res.status===401)throw new Error('Phiên đăng nhập đã hết hạn.');
@@ -112,6 +112,13 @@ export async function fetchScreen(screen:string,day:string,signal:AbortSignal,pe
   if(!result.complete){
     if(result.changed)throw new Error(changed);
     throw new Error('Chưa nhận đủ dữ liệu. Vui lòng đồng bộ lại.');
+  }
+  if(screen==='reports'&&result.report){
+    const {report,ledger}=result;
+    if(report.version!==2||report.integral!==true||!Number.isSafeInteger(report.slips)||
+       !Array.isArray(report.regular)||!Array.isArray(report.urgent)||!Array.isArray(ledger?.rows)||
+       !Number.isSafeInteger(ledger.total)||ledger.rows.length!==Math.min(100,ledger.total))throw new Error(changed);
+    return {session:result.session,report,ledger,settings:report.settings};
   }
   if(compact){
     if(result.day!==day||!Array.isArray(result.loans)||!Array.isArray(result.patients)||!Array.isArray(result.stock)||!result.daily)throw new Error(changed);

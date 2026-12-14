@@ -1,5 +1,5 @@
 'use client';
-import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { createViewSource, localDay, type ViewSource, type InitialData } from '@/lib/view-source';
 import { borrowedFor, fetchScreen } from '@/lib/dashboard-data';
@@ -81,7 +81,7 @@ export default function DashboardApp({initialSession,initial}:{initialSession:An
  const target=tab;
  const load=async(background=false,force=false)=>{
   const seq=++loadSeqRef.current;
-  if(force)source.clear();
+  if(force)source.refresh();
   setRefreshing(true);
   try{
    const fresh=await source.load(tab);
@@ -100,7 +100,14 @@ export default function DashboardApp({initialSession,initial}:{initialSession:An
   }finally{if(seq===loadSeqRef.current)setRefreshing(false)}
  };
  useEffect(()=>()=>source.clear(),[source]);
- useEffect(()=>{void load();return ()=>{++loadSeqRef.current}},[tab]);
+ useLayoutEffect(()=>{
+  const cached=source.peek(tab);
+  if(cached){
+   setData({...cached,screen:tab});
+   setRefreshing(false);setSyncError('');setError('');
+  }else void load();
+  return ()=>{++loadSeqRef.current};
+ },[tab]);
  useEffect(()=>{document.body.classList.toggle('menu-open',sidebarOpen);const close=(e:KeyboardEvent)=>{if(e.key==='Escape')setSidebarOpen(false)};window.addEventListener('keydown',close);return()=>{document.body.classList.remove('menu-open');window.removeEventListener('keydown',close)}},[sidebarOpen]);const notify=(m:string)=>{setToast(m);setTimeout(()=>setToast(''),3500)};
  const doAction=async(name:string,payload:AnyRow|(()=>Promise<AnyRow>))=>{
   if(refreshing||syncError){const message='Cần đồng bộ xong trước khi lưu phiếu tiếp theo.';setError(message);throw new Error(message)}
@@ -249,11 +256,18 @@ function Inventory({data,save}:{data:AnyRow,save:Function}){
  const itemIndex=useMemo(()=>new Map<string,AnyRow>(data.items.map((r:AnyRow)=>[r.id,r])),[data.items]);
  const active=useMemo(()=>data.patients.filter((p:AnyRow)=>p.status==='ACTIVE'&&(departmentId==='__ALL__'||p.department_id===departmentId)),[data.patients,departmentId]);
  const detail=useMemo(()=>active.flatMap((p:AnyRow)=>borrowedFor(data,p.id).map((b:any)=>({patient:p,itemId:b.itemId,qty:b.borrowedQty}))).filter((x:any)=>itemIndex.get(x.itemId)?.item_type==='LINEN'),[active,data,itemIndex]);
- const expected=new Map<string,number>();detail.forEach((x:any)=>expected.set(x.itemId,(expected.get(x.itemId)||0)+Number(x.qty)));
+ const expected=useMemo(()=>{
+  const sums=new Map<string,number>();
+  detail.forEach((x:any)=>sums.set(x.itemId,(sums.get(x.itemId)||0)+Number(x.qty)));
+  return sums;
+ },[detail]);
  const initial=linens.map((x:AnyRow)=>({itemId:x.id,expectedQty:expected.get(x.id)||0,actualQty:0}));
  const filteredInitial=itemId==='__ALL__'?initial:initial.filter((x:any)=>x.itemId===itemId);
  const normalizedSearch=patientSearch.trim().toLowerCase();
- const filteredDetail=(itemId==='__ALL__'?detail:detail.filter((x:any)=>x.itemId===itemId)).filter((x:any)=>!normalizedSearch||String(x.patient.medical_code+' '+x.patient.full_name).toLowerCase().includes(normalizedSearch));
+ const filteredDetail=useMemo(()=>{
+  const lines=itemId==='__ALL__'?detail:detail.filter((x:any)=>x.itemId===itemId);
+  return normalizedSearch?lines.filter((x:any)=>String(x.patient.medical_code+' '+x.patient.full_name).toLowerCase().includes(normalizedSearch)):lines;
+ },[itemId,detail,normalizedSearch]);
  const detailPage=useTablePage(filteredDetail,[departmentId,itemId,patientSearch].join("/"));
  const historyPage=useHistoryPage('stocktakes',data,'','',historyEdit);
  const history=historyPage.rows;
@@ -353,14 +367,17 @@ function Reports({data:initial}:{data:AnyRow}){
  const setWeek=()=>{const end=new Date(),start=new Date(end);start.setDate(end.getDate()-((end.getDay()+6)%7));const ymd=(d:Date)=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;setFrom(ymd(start));setTo(ymd(end))};
  const setMonth=()=>{setFrom(monthStart());setTo(localToday())};
  const issues=(data.issues||[]).filter((x:AnyRow)=>inRange(x.issue_date));
- const emergency=(data.transactions||[]).filter((x:AnyRow)=>x.transaction_type==='EMERGENCY_ISSUE'&&inRange(x.transaction_date));
- const summarize=(type:'LINEN'|'SUPPLY')=>{const map=new Map<string,AnyRow>();const add=(item:AnyRow,regular:number,urgent:number)=>{if(!item||item.item_type!==type)return;const key=String(item.id||item.code||item.name),old=map.get(key)||{code:item.code,name:item.name,unit:item.unit,regularQty:0,emergencyQty:0,totalQty:0};old.regularQty+=regular;old.emergencyQty+=urgent;old.totalQty+=regular+urgent;map.set(key,old)};issues.forEach((slip:AnyRow)=>(slip.issue_items||[]).forEach((line:AnyRow)=>add(line.catalog_items,Number(line.quantity)||0,0)));emergency.forEach((line:AnyRow)=>add(line.catalog_items,0,Number(line.out_qty)||0));return [...map.values()].sort((a:AnyRow,b:AnyRow)=>String(a.name).localeCompare(String(b.name),'vi'))};
+ const emergency=data.report?.urgent??(data.transactions||[]).filter((x:AnyRow)=>x.transaction_type==='EMERGENCY_ISSUE'&&inRange(x.transaction_date));
+ const summarize=(type:'LINEN'|'SUPPLY')=>{const map=new Map<string,AnyRow>();const add=(item:AnyRow,regular:number,urgent:number)=>{if(!item||item.item_type!==type)return;const key=String(item.id||item.code||item.name),old=map.get(key)||{code:item.code,name:item.name,unit:item.unit,regularQty:0,emergencyQty:0,totalQty:0};old.regularQty+=regular;old.emergencyQty+=urgent;old.totalQty+=regular+urgent;map.set(key,old)};const addRegular=(line:AnyRow)=>add(line.catalog_items,Number(line.quantity)||0,0);
+ if(data.report)data.report.regular.forEach(addRegular);
+ else issues.forEach((slip:AnyRow)=>(slip.issue_items||[]).forEach(addRegular));
+ emergency.forEach((line:AnyRow)=>add(line.catalog_items,0,Number(line.out_qty)||0));return [...map.values()].sort((a:AnyRow,b:AnyRow)=>String(a.name).localeCompare(String(b.name),'vi'))};
  const linenRows=summarize('LINEN'),supplyRows=summarize('SUPPLY');
  const linenTotal=linenRows.reduce((sum:number,x:AnyRow)=>sum+x.totalQty,0),supplyTotal=supplyRows.reduce((sum:number,x:AnyRow)=>sum+x.totalQty,0);
  const ledger=useHistoryPage('transactions',period.value,from,to);
  const visible=ledger.rows;
  const SummaryTable=({title,rows,total}:{title:string,rows:AnyRow[],total:number})=><section className="card section-gap"><div className="topbar"><h2>{title}</h2><span className="badge green">Tổng: {total}</span></div><div className="table-wrap"><table><thead><tr><th>Mã</th><th>Mặt hàng</th><th>Cấp theo phiếu</th><th>Cấp đột xuất</th><th>Tổng cấp trong kỳ</th><th>ĐVT</th></tr></thead><tbody>{rows.length?rows.map((x:AnyRow)=><tr key={x.code+'-'+x.name}><td>{x.code}</td><td>{x.name}</td><td>{x.regularQty}</td><td>{x.emergencyQty}</td><td><b>{x.totalQty}</b></td><td>{x.unit}</td></tr>):<tr><td colSpan={6}>Không có dữ liệu cấp phát trong khoảng ngày đã chọn.</td></tr>}</tbody><tfoot><tr><th colSpan={4}>TỔNG CỘNG</th><th>{total}</th><th></th></tr></tfoot></table></div></section>;
- return <><section className="card"><div className="topbar"><div><h2>BÁO CÁO CẤP PHÁT THEO THỜI GIAN</h2><span className="muted">Theo dõi riêng đồ vải và vật tư theo tuần, tháng hoặc khoảng ngày tùy chọn.</span></div><div className="actions" style={{marginTop:0}}><button type="button" className="btn secondary" onClick={setWeek}>Tuần này</button><button type="button" className="btn primary" onClick={setMonth}>Tháng này</button></div></div><div className="form-grid"><div className="field"><label>Từ ngày<input type="date" value={from} max={to||undefined} onChange={e=>setFrom(e.target.value)}/></label></div><div className="field"><label>Đến ngày<input type="date" value={to} min={from||undefined} onChange={e=>setTo(e.target.value)}/></label></div></div>{period.notice||<><div className="grid kpis section-gap"><div className="kpi"><strong>{issues.length}</strong><span>Phiếu cấp trong kỳ</span></div><div className="kpi"><strong>{linenTotal}</strong><span>Tổng đồ vải đã cấp</span></div><div className="kpi"><strong>{supplyTotal}</strong><span>Tổng vật tư đã cấp</span></div><div className="kpi"><strong>{emergency.reduce((sum:number,x:AnyRow)=>sum+Number(x.out_qty||0),0)}</strong><span>Tổng cấp đột xuất</span></div></div></>}</section>{!period.notice&&<><SummaryTable title="ĐỒ VẢI ĐÃ CẤP" rows={linenRows} total={linenTotal}/><SummaryTable title="VẬT TƯ ĐÃ CẤP" rows={supplyRows} total={supplyTotal}/><section className="card section-gap"><h2>Giao dịch kho trong kỳ</h2>{ledger.controls}<div className="table-wrap"><table><thead><tr><th>Ngày</th><th>Loại</th><th>Mặt hàng</th><th>Nhập</th><th>Xuất</th><th>Tồn sau</th><th>Người thực hiện</th></tr></thead><tbody>{visible?.length?visible.map((x:AnyRow)=><tr key={x.id}><td>{displayDate(x.transaction_date)}</td><td>{x.transaction_type}</td><td>{x.catalog_items?.name}</td><td>{x.in_qty}</td><td>{x.out_qty}</td><td>{x.balance_after}</td><td>{x.performed_by}</td></tr>):<tr><td colSpan={7}>{visible?'Không có giao dịch kho trong khoảng ngày đã chọn.':'—'}</td></tr>}</tbody></table></div></section></>}</>
+ return <><section className="card"><div className="topbar"><div><h2>BÁO CÁO CẤP PHÁT THEO THỜI GIAN</h2><span className="muted">Theo dõi riêng đồ vải và vật tư theo tuần, tháng hoặc khoảng ngày tùy chọn.</span></div><div className="actions" style={{marginTop:0}}><button type="button" className="btn secondary" onClick={setWeek}>Tuần này</button><button type="button" className="btn primary" onClick={setMonth}>Tháng này</button></div></div><div className="form-grid"><div className="field"><label>Từ ngày<input type="date" value={from} max={to||undefined} onChange={e=>setFrom(e.target.value)}/></label></div><div className="field"><label>Đến ngày<input type="date" value={to} min={from||undefined} onChange={e=>setTo(e.target.value)}/></label></div></div>{period.notice||<><div className="grid kpis section-gap"><div className="kpi"><strong>{data.report?.slips??issues.length}</strong><span>Phiếu cấp trong kỳ</span></div><div className="kpi"><strong>{linenTotal}</strong><span>Tổng đồ vải đã cấp</span></div><div className="kpi"><strong>{supplyTotal}</strong><span>Tổng vật tư đã cấp</span></div><div className="kpi"><strong>{emergency.reduce((sum:number,x:AnyRow)=>sum+Number(x.out_qty||0),0)}</strong><span>Tổng cấp đột xuất</span></div></div></>}</section>{!period.notice&&<><SummaryTable title="ĐỒ VẢI ĐÃ CẤP" rows={linenRows} total={linenTotal}/><SummaryTable title="VẬT TƯ ĐÃ CẤP" rows={supplyRows} total={supplyTotal}/><section className="card section-gap"><h2>Giao dịch kho trong kỳ</h2>{ledger.controls}<div className="table-wrap"><table><thead><tr><th>Ngày</th><th>Loại</th><th>Mặt hàng</th><th>Nhập</th><th>Xuất</th><th>Tồn sau</th><th>Người thực hiện</th></tr></thead><tbody>{visible?.length?visible.map((x:AnyRow)=><tr key={x.id}><td>{displayDate(x.transaction_date)}</td><td>{x.transaction_type}</td><td>{x.catalog_items?.name}</td><td>{x.in_qty}</td><td>{x.out_qty}</td><td>{x.balance_after}</td><td>{x.performed_by}</td></tr>):<tr><td colSpan={7}>{visible?'Không có giao dịch kho trong khoảng ngày đã chọn.':'—'}</td></tr>}</tbody></table></div></section></>}</>
 }
 
 function Settings({data,save}:{data:AnyRow,save:Function}){async function settings(e:FormEvent<HTMLFormElement>){e.preventDefault();const formElement=e.currentTarget;const f=new FormData(formElement);await save('saveSettings',{rows:data.settings.map((x:AnyRow)=>({key:x.key,value:f.get(x.key),description:x.description}))})}async function catalog(e:FormEvent<HTMLFormElement>){e.preventDefault();const formElement=e.currentTarget;const f=new FormData(formElement);await save('saveCatalog',{item:{code:f.get('code'),name:f.get('name'),item_type:f.get('item_type'),item_group:f.get('item_group'),unit:f.get('unit'),default_qty:Number(f.get('default_qty')),collectable:f.get('collectable')==='on',active:true,sort_order:999}});formElement.reset()}async function password(e:FormEvent<HTMLFormElement>){e.preventDefault();const formElement=e.currentTarget;const f=new FormData(formElement);await save('changePassword',{password:f.get('password')});formElement.reset()}return <div className="grid two"><form className="card" onSubmit={settings}><h2>Thông tin chung</h2>{data.settings.map((x:AnyRow)=><label key={x.key}>{x.description}<input name={x.key} defaultValue={x.value}/></label>)}<div className="actions"><button className="btn success">Lưu cài đặt</button></div></form><div className="grid"><form className="card" onSubmit={catalog}><h2>Thêm/sửa đồ vải, vật tư</h2><div className="form-grid"><div className="field"><label>Mã<input name="code" required/></label></div><div className="field"><label>Tên<input name="name" required/></label></div><div className="field"><label>Loại<select name="item_type"><option value="LINEN">Đồ vải</option><option value="SUPPLY">Vật tư</option></select></label></div><div className="field"><label>Nhóm<input name="item_group"/></label></div><div className="field"><label>Đơn vị<input name="unit" defaultValue="cái"/></label></div><div className="field"><label>Số lượng mặc định<input name="default_qty" type="number" defaultValue="1"/></label></div><div className="field full"><label><input style={{width:'auto'}} name="collectable" type="checkbox" defaultChecked/> Thu gom khi ra viện</label></div></div><div className="actions"><button className="btn success">Lưu danh mục</button></div></form><form className="card" onSubmit={password}><h2>Đổi mật khẩu quản lý</h2><label>Mật khẩu mới<input name="password" type="password" minLength={8} required/></label><div className="actions"><button className="btn warning">Đổi mật khẩu</button></div></form></div></div>}

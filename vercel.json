@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["hnd1"],
   "git": {
     "deploymentEnabled": {
       "perf/linen-verified-20261214": false

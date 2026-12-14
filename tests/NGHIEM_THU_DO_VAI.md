@@ -33,3 +33,14 @@ Thử cố tình tăng số đã thu lên một đơn vị làm đối chiếu t
 6. Khi cần quay lại, dùng bản triển khai ổn định trước đó. Giữ nguyên các phiếu phát sinh, không khôi phục bảng cũ đè lên dữ liệu mới. Nếu chỉ tắt `LINEN_LIVE_V1`, ứng dụng dùng lại phép tính và đường ghi cũ sau khi triển khai lại.
 
 Nhánh thử đã tắt tự động triển khai Vercel riêng cho tên nhánh này. Trạng thái đối chiếu dữ liệu vận hành và thời gian thực tế sau phát hành cần xác nhận riêng.
+
+## Kiểm thử truyền dữ liệu và báo cáo trên bản kế tiếp
+
+So sánh với bản `43caba0`. Giao dịch ghi vẫn dùng hai hàm cấp và thu đã kiểm thử ở trên. Vùng mặc định của Vercel là Tokyo để gần dự án Supabase tại cùng khu vực.
+
+- `LINEN_LIVE_V1=on` giữ cách tính đang vận hành. `LINEN_DELTA_V2=on` bật cách truyền mới sau khi cài migration `linen_transfer_v2`. Biến này dùng trên máy chủ. Khi tắt và triển khai lại, ứng dụng dùng cách truyền của bản trước.
+- Khi kiểm tra phiên, máy chủ đối chiếu người dùng qua Supabase Auth và hồ sơ hoạt động của chính người đó theo RLS. Chỉ máy chủ được gọi hàm tổng hợp dữ liệu. API báo cáo kiểm tra quyền ADMIN. Ứng dụng cũ vẫn nhận định dạng cũ.
+- Dữ liệu trong phiên được chia thành 64 nhóm không giới hạn số dòng, cộng thêm kho và danh mục. Sau khi lưu, trình duyệt chỉ gửi mã kiểm tra SHA-256. Máy chủ đối chiếu lại toàn bộ nhóm với cùng một ảnh chụp cơ sở dữ liệu. Nhóm đã đổi được thay toàn bộ, kể cả khi có người ra viện. Bản trả về không hợp lệ sẽ bị từ chối. Không lưu hồ sơ vào bộ nhớ bền vững của trình duyệt.
+- Chạy các bài thử cũ, thêm `node tests/session-delta.cjs` và chạy lại `tests/postgres-linen.cjs` trên PostgreSQL dùng một lần. Bộ thử đối chiếu toàn bộ từng dòng, thứ tự, kho, báo cáo, sửa đồng thời, thay danh mục, sai mã kiểm tra, phiên đã hết hạn và tài khoản bị khóa.
+- Chạy `tests/reconcile-transfer.sql`, `tests/reconcile-report.sql` và `tests/reconcile-live.sql` bằng quyền chủ cơ sở dữ liệu trên đúng dự án. Tất cả cột kết thúc bằng `_match` phải đúng, các cột `differences` bằng 0. Báo cáo dùng đường cũ khi có số lượng lẻ để giữ nguyên thứ tự làm tròn. Đối chiếu số lượng và mã kiểm tra của dữ liệu lịch sử trước và sau phát hành.
+- Xác minh đăng nhập, tổng quan, chuyển 9 mục, ra viện, đồng bộ danh sách và xem trang cuối sổ kho, lịch sử kiểm kê bằng dữ liệu thử. Không tạo phiếu thử trên hệ thống thật. So sánh thời gian xác thực và đọc với cùng nhóm yêu cầu từ nhật ký ứng dụng. Số byte JSON tại cơ sở dữ liệu không phải số byte đã nén trên đường truyền.

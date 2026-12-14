@@ -1,5 +1,6 @@
 import { historyPage } from '@/lib/history-page';
-import { readLive } from '@/lib/loan-summary';
+import { readLive, readDelta, deltaEnabled } from '@/lib/loan-summary';
+import { validHash, validPart } from '@/lib/linen-snapshot';
 import { batches } from '@/lib/dashboard-stream';
 import { screens } from '@/lib/dashboard-data';
 import { loadPages } from '@/lib/dashboard-query';
@@ -8,6 +9,32 @@ import { requireSession } from '@/lib/auth';
 import { fail, ok } from '@/lib/http';
 
 export const dynamic = 'force-dynamic';
+
+// POST keeps revision hashes out of shared URLs and access logs. This endpoint
+// performs a read only. The server never accepts patient fields from the client.
+export async function POST(request: Request){
+  try{
+    const start=Date.now();
+    if(!deltaEnabled())throw new Error('Cần tải lại phiên bản hiện tại.');
+    const {id,role,fullName}=await requireSession();
+    const authMs=Date.now()-start;
+    const {day,seen}=await request.json();
+    if(typeof day!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(day)||!seen||typeof seen!=='object'||
+        Array.isArray(seen)||Object.keys(seen).length>66||
+        Object.entries(seen).some(([k,v])=>!validPart(k)||!validHash(v)))
+      throw new Error('Thông tin đồng bộ không hợp lệ.');
+    const result=await readDelta({id,role,fullName},day,seen,
+      AbortSignal.any([request.signal,AbortSignal.timeout(30000)]));
+    const bytes=new TextEncoder().encode(JSON.stringify({...result,complete:true}));
+    console.info('dashboard_request',{screen:'delta',authMs,readMs:Date.now()-start-authMs,bytes:bytes.length});
+    return new Response(new ReadableStream({
+      start(controller){
+        for(let i=0;i<bytes.length;i+=65536)controller.enqueue(bytes.subarray(i,i+65536));
+        controller.close();
+      }
+    }),{headers:{'Cache-Control':'private, no-store','Content-Type':'application/json; charset=utf-8'}});
+  }catch(error){return fail(error)}
+}
 
 export async function GET(request: Request) {
   try {
@@ -42,6 +69,25 @@ export async function GET(request: Request) {
         }
       });
       return new Response(stream,{headers:{'Cache-Control':'private, no-store','Content-Type':'application/json; charset=utf-8'}});
+    }
+    if(params.get('v')==='3'&&screen==='reports'&&params.get('summary')==='1'&&params.get('reportVersion')==='2'&&deltaEnabled()){
+      // The existing requireSession guard has verified ADMIN. A fractional
+      // quantity uses the original per-line JS summation for the same rounding.
+      const [result,ledger]=await Promise.all([
+        s.rpc('linen_report_summary_v2',{p_from:from||null,p_to:to||null}).abortSignal(request.signal),
+        historyPage('transactions',0,from,to,request.signal)
+      ]);
+      const report=result.data;
+      if(!result.error&&report?.version===2&&Array.isArray(report.settings)&&report.integral===true&&Number.isSafeInteger(report.slips)&&
+         Array.isArray(report.regular)&&Array.isArray(report.urgent)&&
+         report.regular.every((r:any)=>Number.isSafeInteger(r.quantity))&&
+         report.urgent.every((r:any)=>Number.isSafeInteger(r.out_qty))){
+        const {id,role,fullName}=session;
+        console.info('dashboard_request',{screen:'reports',authMs:authTime,readMs:Date.now()-started-authTime});
+        return Response.json({session:{id,role,fullName},report,ledger,complete:true},
+          {headers:{'Cache-Control':'private, no-store'}});
+      }
+      request.signal.throwIfAborted();
     }
     if(params.get('v')==='3'){
       const day=params.get('day')||'';

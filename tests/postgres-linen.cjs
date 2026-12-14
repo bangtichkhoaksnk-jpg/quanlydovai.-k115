@@ -74,7 +74,24 @@ const run=async()=>{
     const check=async(...expected)=>assert.deepEqual(Object.values(await state()),expected);
     await assert.rejects(a.query('select public.dashboard_active_loans_v1()'),/permission denied/);
     await assert.rejects(issue(disabled,1),/UNAUTHORIZED/);
+    const {parseLive,unpackLive,fingerprints}=await import('../lib/linen-snapshot.ts');
+    const delta=async(parts)=>(await one(service,'select public.dashboard_linen_delta_v2($1,$2) as d',[day,fingerprints(parts)])).d;
+    const compare=async(parts)=>{
+      const wire=await delta(parts);
+      const decoded=await unpackLive(wire,day,parts);
+      const previous=parseLive(await live(),day,true);
+      const asMaps=x=>({...x,loans:new Map(x.loans)});
+      assert.deepEqual(asMaps(decoded.snapshot),asMaps(previous));
+      return {...decoded,wire};
+    };
+    await assert.rejects(a.query("select public.dashboard_linen_delta_v2(current_date,'{}')"),/permission denied/);
+    const prof=await one(a,'select public.linen_current_profile_v2() as x,auth.uid() as id');
+    assert.equal(prof.x.id,prof.id);assert.equal(prof.x.role,'STAFF');assert.equal(prof.x.active,true);
+    assert.equal((await one(disabled,'select public.linen_current_profile_v2() as x')).x,null);
+    const empty=await compare();
     const original=await issue(a,4);
+    const warm=await compare(empty.parts);
+    assert.equal(warm.wire.parts.reference[1],null);assert.ok(warm.wire.parts.stock[1]);
     assert.equal(original.appended,false);
     const patientId=(await live()).patients[0].id;
     const collect=(client,borrowedQty,returnedQty,discharged,episode=null,collectionRevision=0)=>exec(client,'linen_collect_v1',{
@@ -92,14 +109,22 @@ const run=async()=>{
     // Old behavior records a shortage on a partial collection, yet only actual
     // returns reduce outstanding quantity. Do not reinterpret historic losses.
     await check(91,5,4,5,1,1,3);
+    const partial=await compare(warm.parts);
+    assert.equal(partial.snapshot.loans[0][1][0].borrowedQty,5);
     const exit=await collect(b,5,5,true,null,1);
     await check(91,0,9,5,2,1,3);
+    const exited=await compare(partial.parts);
+    assert.equal(exited.snapshot.patients.length,0);
+    assert.equal(exited.parts.size,2);
     await assert.rejects(issue(a,1,extra),/đã thay đổi/);
     const again=await issue(a,5);
     assert.ok(again.reAdmitted&&!again.appended&&again.slipNo!==original.slipNo);
     await assert.rejects(collect(b,5,5,true),/Đợt điều trị/);
     await assert.rejects(collect(a,5,6,false,exit.collectionId,2),/đã thay đổi/);
     await check(86,5,9,5,2,2,4);
+    const reentry=await compare(partial.parts);
+    assert.equal(reentry.snapshot.patients[0].episode,exit.collectionId);
+    assert.equal(reentry.snapshot.loans[0][1][0].borrowedQty,5);
     const snap=await live();
     assert.equal(snap.patients[0].episode,exit.collectionId);
     assert.deepEqual(snap.overview,{admitted:1,discharged:0,linen:14,supply:0,returned:9,lost:5});
@@ -181,6 +206,49 @@ const run=async()=>{
     console.table(report.map(({kind,before_qty,after_qty,differences})=>({kind,before_qty,after_qty,differences})));
     const negativeControl=parityQuery.replace("(j#>>'{overview,returned}')::numeric","(j#>>'{overview,returned}')::numeric+1");
     assert.ok((await service.query(negativeControl)).rows.every(r=>!r.all_passed));
+    const verify=fs.readFileSync('tests/reconcile-transfer.sql','utf8')
+      .replace("(now() at time zone 'Asia/Ho_Chi_Minh')::date","date '2026-12-14'");
+    const checks=await one(service,verify);
+    const matches=Object.keys(checks).filter(k=>k.endsWith('_match'));
+    assert.equal(matches.length,6);
+    assert.ok(matches.every(k=>checks[k]===true));
+    await assert.rejects(a.query('select public.linen_report_summary_v2(null,null)'),/permission denied/);
+    const comparison=fs.readFileSync('tests/reconcile-report.sql','utf8')
+      .replace("(now() at time zone 'Asia/Ho_Chi_Minh')::date","date '2026-12-14'");
+    const counts=(await service.query(comparison)).rows;
+    assert.equal(counts.length,3);
+    assert.ok(counts.every(x=>x.integral&&x.slips_match&&x.differences==='0'));
+    assert.equal(counts[0].urgent_qty,'2');
+    const none=await one(service,"select public.linen_report_summary_v2('2000-01-01','2000-12-31') d");
+    assert.equal(none.d.slips,0);assert.deepEqual(none.d.urgent,[]);assert.deepEqual(none.d.regular,[]);
+    const full=await compare();
+    const unchanged=await compare(full.parts);
+    assert.ok(Object.values(unchanged.wire.parts).every(x=>x[1]===null));
+    const bytesOf=x=>Buffer.byteLength(JSON.stringify(x));
+    await assert.rejects(unpackLive(unchanged.wire,day));
+    await assert.rejects(unpackLive({...full.wire,count:full.wire.count+1},day));
+    await assert.rejects(unpackLive({...full.wire,sequence:full.wire.sequence.slice(1)},day));
+    const damaged=structuredClone(full.wire);
+    damaged.parts.stock[1]+=' ';
+    await assert.rejects(unpackLive(damaged,day));
+    const mismatch=structuredClone(unchanged.wire);
+    mismatch.parts.stock[0]='0'.repeat(64);
+    await assert.rejects(unpackLive(mismatch,day,full.parts));
+    const earlier=full.snapshot.patients[0].full_name;
+    full.snapshot.patients[0].full_name='Edited in memory only';
+    assert.equal((await compare(full.parts)).snapshot.patients[0].full_name,earlier);
+    // A second user's write inside the reuse window must be reflected as well.
+    await Promise.all([issue(a,1,{patientId,episode:exit.collectionId}),
+      b.query("update patients set note='Khác' where medical_code='TEST201'")]);
+    const updated=await compare(full.parts);
+    assert.ok(updated.wire.parts.stock[1]);assert.equal(updated.wire.parts.reference[1],null);
+    assert.equal(updated.snapshot.patients.find(p=>p.medical_code==='TEST201').note,'Khác');
+    assert.ok(bytesOf(updated.wire)<bytesOf(full.wire)/3);
+    await c.query("update departments set name=name||' updated' where id=$1",[departmentId]);
+    const catalogUpdate=await compare(updated.parts);
+    assert.ok(catalogUpdate.wire.parts.reference[1]);
+    console.log('PASS authenticated session, full, simultaneous changes, catalog, deletion of last active row, incomplete response, exact order',
+      {prior:bytesOf(now),full:bytesOf(full.wire),same:bytesOf(unchanged.wire),changed:bytesOf(updated.wire)});
     const size=Buffer.byteLength(JSON.stringify(now.balances));
     console.log('PASS same stock, loans, returns, losses. Synthetic numbers:',{...stats,loan:baseline.reduce((n,x)=>n+x[2],0),
       patients:now.patients.length,balances:baseline.length,bytesBefore:bytes,bytesAfter:size});
