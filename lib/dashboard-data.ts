@@ -89,3 +89,30 @@ export async function readDashboard(fetchPage:(query:string)=>Promise<Batch>,scr
   }
   return data;
 }
+
+export async function fetchScreen(screen:string,day:string,signal:AbortSignal){
+  const params=new URLSearchParams({v:'3',screen,day});
+  const res=await fetch('/api/data?'+params,{credentials:'same-origin',cache:'no-store',signal});
+  if(res.status===401)throw new Error('Phiên đăng nhập đã hết hạn.');
+  if(res.status===403)throw new Error('Chỉ người quản lý được mở mục này.');
+  if(!res.ok)throw new Error('Không tải được dữ liệu ('+res.status+'). Hãy thử lại.');
+  let result;
+  try { result=await res.json(); }
+  catch {
+    signal.throwIfAborted();
+    throw new Error('Kết nối bị ngắt khi tải dữ liệu. Vui lòng đồng bộ lại.');
+  }
+  if(!result.complete){
+    if(result.changed)throw new Error(changed);
+    throw new Error('Chưa nhận đủ dữ liệu. Vui lòng đồng bộ lại.');
+  }
+  let i=0;
+  const data=await readDashboard(async ()=>{
+    signal.throwIfAborted();
+    const pages=result.batches[i++];
+    if(!pages)throw new Error(changed);
+    return {session:result.session,pages};
+  },screen,day);
+  if(i!==result.batches.length)throw new Error(changed);
+  return data;
+}

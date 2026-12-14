@@ -42,6 +42,11 @@ export async function loadPages(params:URLSearchParams,signal?:AbortSignal){
       tables.collectionLines=()=>select('collection_items','id,item_id,returned_qty,collection_id,collections!inner(patients!inner(status))')
         .eq('collections.patients.status','ACTIVE').order('id');
     }
+    if(screen==='reports'){
+      tables.issues=()=>recent('issue_slips','id,issue_date,created_at');
+      tables.issueLines=()=>select('issue_items','id,item_id,quantity,slip_id').order('id');
+      tables.transactions=()=>recent('warehouse_transactions','id,created_at,transaction_date,transaction_type,item_id,in_qty,out_qty,balance_after,performed_by,catalog_items(name,code,unit,item_type)');
+    }
     const desc = {ascending:false};
     function select(table:string, fields='*') {
       return s.from(table).select(fields,{count:'exact'});
@@ -61,6 +66,10 @@ export async function loadPages(params:URLSearchParams,signal?:AbortSignal){
       const {data,error,count} = await query;
       if (error) throw error;
       if (!Array.isArray(data) || !Number.isSafeInteger(count) || count<0) throw new Error('Không xác minh được số dòng.');
+      // Drop filter-only joins before sending thousands of detail lines.
+      if (screen && ['issueLines','collectionLines','todayIssued','todayReturned'].includes(key)) {
+        for (const row of data) { delete row.issue_slips; delete row.collections; }
+      }
       return [key,{rows:data,total:count}];
     }));
     return Object.fromEntries(results);

@@ -3,6 +3,10 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { getPublicSupabaseConfig } from '@/lib/supabase/config';
 
 export async function updateSession(request: NextRequest) {
+  // The data route verifies getUser() and the active profile itself.
+  // It also owns refreshed cookies. Avoid a second auth round trip.
+  const path=request.nextUrl.pathname;
+  if (path==='/api/data'||path==='/login'||path==='/api/auth/login'||path==='/') return NextResponse.next();
   let response = NextResponse.next({ request });
   const { url, key } = getPublicSupabaseConfig();
 
@@ -19,9 +23,15 @@ export async function updateSession(request: NextRequest) {
     },
   });
 
+  if(path==='/mo'||path==='/dashboard'){
+    // Refresh expiring cookies only. Never use the cookie as proof of identity.
+    // DashboardPage calls getUser() and validates the active profile before any reads.
+    await supabase.auth.getSession();
+    return response;
+  }
   const { data } = await supabase.auth.getClaims();
   const authenticated = Boolean(data?.claims?.sub);
-  const path = request.nextUrl.pathname;
+
   const isPublic =
     path === '/login' ||
     path.startsWith('/auth/callback') ||

@@ -1,3 +1,5 @@
+import { batches } from '@/lib/dashboard-stream';
+import { screens } from '@/lib/dashboard-data';
 import { loadPages } from '@/lib/dashboard-query';
 import { db } from '@/lib/supabase';
 import { requireSession } from '@/lib/auth';
@@ -7,9 +9,44 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
   try {
-    const session = await requireSession();
-    const s = db();
     const params = new URL(request.url).searchParams;
+    const screen=params.get('screen')||'';
+    const session = await requireSession(screen==='reports'||screen==='settings');
+    const s = db();
+    if(params.get('v')==='3'){
+      const day=params.get('day')||'';
+      if(!Object.hasOwn(screens,screen)||!/^\d{4}-\d{2}-\d{2}$/.test(day))throw new Error('Mục hoặc ngày không hợp lệ.');
+      const abort=new AbortController();
+      const signal=AbortSignal.any([request.signal,abort.signal]);
+      const encoder=new TextEncoder();
+      const {id,fullName,role}=session;
+      // A single authenticated request streams verified pages. The browser
+      // only commits the result after receiving the final completion flag.
+      const stream=new ReadableStream({
+        async start(controller){
+          const send=(value:string)=>controller.enqueue(encoder.encode(value));
+          try{
+            send('{"session":'+JSON.stringify({id,fullName,role})+',"batches":[');
+            let first=true;
+            for await(const pages of batches(screen,day,p=>loadPages(p,signal))){
+              signal.throwIfAborted();
+              send((first?'':',')+JSON.stringify(pages));
+              first=false;
+            }
+            send('],"complete":true}');
+          }catch(e){
+            if(signal.aborted)return;
+            const changed=e instanceof Error && e.message==='changed';
+            console.warn('dashboard_read_failed',screen,changed?'changed':'query');
+            send('],"complete":false,"changed":'+changed+'}');
+          }finally{
+            if(!abort.signal.aborted)controller.close();
+          }
+        },
+        cancel(){abort.abort()}
+      });
+      return new Response(stream,{headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'private, no-store'}});
+    }
     if (params.get('v') !== '2') throw new Error('Phiên bản này đã cũ. Mở https://quanlydovaidk115.vercel.app/mo để vào bản hiện hành.');
     const inventory=params.get('inventory');
     if (inventory) {

@@ -70,3 +70,35 @@ for(const screen of Object.keys(screens)){
  }
 }
 console.log('Screen-specific requests and separate balances passed');
+
+const {fetchScreen}=await import('../lib/dashboard-data.ts');
+const originalFetch=globalThis.fetch;
+try{
+ const payload={session:{id:'test',role:'ADMIN'},complete:true,batches:[]};
+ const keys=['settings',...screens.reports];
+ for(let offset=0;offset<3021;offset+=750){
+  const pages={};
+  for(const key of keys){
+   const rows=tables[key]||[];
+   if(offset===0||offset<rows.length)pages[key]={total:rows.length,rows:rows.slice(offset,offset+750)};
+  }
+  payload.batches.push(pages);
+ }
+ const read=()=>fetchScreen('reports','2026-12-14',new AbortController().signal);
+ globalThis.fetch=async()=>Response.json(payload);
+ const loaded=await read();
+ assert.equal(loaded.transactions.length,3021);
+ assert.equal(loaded.issues[1200].issue_items.length,2402);
+ payload.complete=false;
+ await assert.rejects(read(),/Chưa nhận đủ/);
+ payload.complete=true;
+ payload.batches.pop();
+ await assert.rejects(read(),/thay đổi/);
+ globalThis.fetch=async()=>new Response('{"batches":[');
+ await assert.rejects(read(),/bị ngắt/);
+ globalThis.fetch=async()=>new Response(null,{status:401});
+ await assert.rejects(read(),/hết hạn/);
+ globalThis.fetch=async()=>new Response(null,{status:403});
+ await assert.rejects(read(),/quản lý/);
+ console.log('Complete, missing, interrupted, expired and forbidden response checks passed');
+}finally{globalThis.fetch=originalFetch}
