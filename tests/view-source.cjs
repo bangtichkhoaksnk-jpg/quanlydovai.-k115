@@ -19,8 +19,8 @@ const session={id:'demo',role:'ADMIN'},day=localDay();
   }
   const initial={session,day};
   const loans={then:resolve=>resolve({session,day,loans:[['patient',[{borrowedQty:2}]]]})};
-  const views=createViewSource(session,initial,read,loans);
-  assert.equal(await views.load('overview'),initial);
+  const views=createViewSource(session,{overview:Promise.resolve(initial),balances:loans},read);
+  assert.deepEqual(await views.load('overview'),{...initial,period:undefined}); assert.deepEqual(requests,[]);
   const [issue,collection]=await Promise.all(['issue','collection','inventory','warehouse'].map(tab=>views.load(tab)));
   assert.equal(issue.loans.get('patient')[0].borrowedQty,2);
   assert.equal(issue.loans,collection.loans);
@@ -43,7 +43,7 @@ const session={id:'demo',role:'ADMIN'},day=localDay();
   await assert.rejects(pending,{name:'AbortError'});
   const wrong=createViewSource(session,null,async()=>({session:{...session,role:'STAFF'}}));
   await assert.rejects(wrong.load('reports'),/hết hạn/);
-  const fallback=createViewSource(session,null,read,Promise.resolve(null));
+  const fallback=createViewSource(session,{balances:Promise.resolve(null)},read);
   assert.equal((await fallback.get('balances')).key,'balances');
   const clock=Date.now;
   try{
@@ -58,5 +58,37 @@ const session={id:'demo',role:'ADMIN'},day=localDay();
   });
   await unstable.load('overview');
   assert.equal(attempts,2);
+  const snapshot={session,day,daily:{returned:1},stock:[],patients:[],reference:{items:[{id:'a'}]},
+    loans:[['p',[{itemId:'a',borrowedQty:4,returnedQty:4}]]]};
+  requests.length=0;
+  const live=createViewSource(session,{live:Promise.resolve(snapshot)},async(key,date,signal)=>{
+    requests.push(key);
+    signal.throwIfAborted();
+    return key==='changes'?{...snapshot,reference:null,loans:[],daily:{returned:5}}:snapshot;
+  });
+  const pages=await Promise.all(['overview','issue','collection','inventory','warehouse','settings'].map(t=>live.load(t)));
+  assert.ok(pages.every(p=>p===pages[0]&&p.loans.get('p')[0].borrowedQty===4));
+  assert.deepEqual(requests,[]);
+  live.invalidate('collectDischarge');
+  const [fresh,other]=await Promise.all([live.load('collection'),live.load('issue')]);
+  assert.deepEqual(requests,['changes']);
+  assert.equal(fresh.loans.size,0); assert.equal(fresh.daily.returned,5);
+  assert.equal(fresh.items,pages[0].items); assert.equal(other,fresh);
+  live.invalidate('saveInventory');
+  await live.load('inventory');
+  assert.deepEqual(requests,['changes']);
+  live.invalidate('saveCatalog');
+  await live.load('settings');
+  assert.deepEqual(requests,['changes','live']);
+  const stale=createViewSource(session,{live:Promise.resolve({...snapshot,session:{id:'wrong',role:'ADMIN'}})},read);
+  await assert.rejects(stale.load('issue'),/hết hạn/);
+  const broken=createViewSource(session,{live:Promise.resolve({...snapshot,loans:null})},read);
+  await assert.rejects(broken.load('collection'),/Chưa nhận đủ/);
+  const earlier=live.load('warehouse');
+  await earlier;
+  live.invalidate('saveIssue');
+  const late=live.load('issue');
+  live.clear();
+  await assert.rejects(late,{name:'AbortError'});
   console.log('Scoped reads, reuse, period filters, refresh after writes, session isolation, expiry and retry passed');
 })()

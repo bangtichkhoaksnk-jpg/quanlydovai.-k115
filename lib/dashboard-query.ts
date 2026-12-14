@@ -1,7 +1,7 @@
 import { db } from '@/lib/supabase';
 
 // Server only. Call after session validation; never send the service credential to the browser.
-export async function loadPages(params:URLSearchParams,signal?:AbortSignal,period?:{from:string,to:string}){
+export async function loadPages(params:URLSearchParams,signal?:AbortSignal,period?:{from:string,to:string,summary?:boolean}){
     const s=db();
     // Only allow fixed projections. Every sort ends in a unique key.
     const tables: Record<string, () => any> = {
@@ -31,8 +31,11 @@ export async function loadPages(params:URLSearchParams,signal?:AbortSignal,perio
       tables.todayIssued=()=>select('issue_items','id,item_id,quantity,issue_slips!inner(issue_date)').eq('issue_slips.issue_date',day).order('id');
       tables.todayReturned=()=>select('collection_items','id,returned_qty,collections!inner(collection_date)').eq('collections.collection_date',day).order('id');
       tables.losses=()=>select('losses','id,loss_date,quantity').eq('loss_date',day).order('id');
-    }else if(screen && ['desk','warehouse','issue','collection','inventory'].includes(screen)){
+    }else if(screen && ['warehouse','issue','collection','inventory'].includes(screen)){
       tables.patients=()=>recent('patients','*,departments(name)').eq('status','ACTIVE');
+    }
+    if(screen==='desk'){
+      tables.patients=()=>recent('patients','id,medical_code,full_name,gender,department_id,departments(name),status,admission_date,note,updated_at').eq('status','ACTIVE');
     }
     if(screen && ['overview','balances','issue','collection','inventory'].includes(screen)){
       tables.issues=()=>recent('issue_slips','id,patient_id,issue_date,created_at,patients!inner(status)').eq('patients.status','ACTIVE');
@@ -69,6 +72,12 @@ export async function loadPages(params:URLSearchParams,signal?:AbortSignal,perio
         tables.patients=()=>recent('patients','id,medical_code,full_name,department_id,departments(name),status,admission_date,discharge_date,created_at')
           .or(['status.eq.ACTIVE',match('admission_date'),match('discharge_date')].join(','));
       }
+    }
+    if(screen==='reports'&&period?.summary){
+      // The summary uses all emergency issues in the period. The transaction
+      // ledger itself is read 100 rows at a time, independently of this set.
+      const transactions=tables.transactions;
+      tables.transactions=()=>transactions().eq('transaction_type','EMERGENCY_ISSUE');
     }
     const desc = {ascending:false};
     function select(table:string, fields='*') {

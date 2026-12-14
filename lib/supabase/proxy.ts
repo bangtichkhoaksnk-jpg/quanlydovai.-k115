@@ -3,10 +3,10 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { getPublicSupabaseConfig } from '@/lib/supabase/config';
 
 export async function updateSession(request: NextRequest) {
-  // The data route verifies getUser() and the active profile itself.
-  // It also owns refreshed cookies. Avoid a second auth round trip.
+  // Both API routes verify getUser() and the active profile itself.
+  // They also own refreshed cookies. Avoid a second auth round trip.
   const path=request.nextUrl.pathname;
-  if (path==='/api/data'||path==='/login'||path==='/api/auth/login') return NextResponse.next();
+  if (path==='/api/data'||path==='/api/action'||path==='/login'||path==='/api/auth/login') return NextResponse.next();
   let response = NextResponse.next({ request });
   const { url, key } = getPublicSupabaseConfig();
 

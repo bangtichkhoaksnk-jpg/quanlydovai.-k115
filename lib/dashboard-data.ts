@@ -95,7 +95,9 @@ export async function readDashboard(fetchPage:(query:string)=>Promise<Batch>,scr
 }
 
 export async function fetchScreen(screen:string,day:string,signal:AbortSignal,period?:{from:string,to:string}){
-  const params=new URLSearchParams({v:'3',screen,day});
+  const compact=screen==='live'||screen==='changes';
+  const params=new URLSearchParams({v:compact?'4':'3',screen,day});
+  if(screen==='reports' && period)params.set('summary','1');
   if(period){params.set('from',period.from);params.set('to',period.to)}
   const res=await fetch('/api/data?'+params,{credentials:'same-origin',cache:'no-store',signal});
   if(res.status===401)throw new Error('Phiên đăng nhập đã hết hạn.');
@@ -111,6 +113,10 @@ export async function fetchScreen(screen:string,day:string,signal:AbortSignal,pe
     if(result.changed)throw new Error(changed);
     throw new Error('Chưa nhận đủ dữ liệu. Vui lòng đồng bộ lại.');
   }
+  if(compact){
+    if(result.day!==day||!Array.isArray(result.loans)||!Array.isArray(result.patients)||!Array.isArray(result.stock)||!result.daily)throw new Error(changed);
+    return result as Row;
+  }
   let i=0;
   const data=await readDashboard(async ()=>{
     signal.throwIfAborted();
@@ -119,6 +125,7 @@ export async function fetchScreen(screen:string,day:string,signal:AbortSignal,pe
     return {session:result.session,pages};
   },screen,day);
   if(i!==result.batches.length)throw new Error(changed);
+  if(result.ledger)data.ledger=result.ledger;
   return data;
 }
 

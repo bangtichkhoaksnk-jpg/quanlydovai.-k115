@@ -110,6 +110,20 @@ async function changeStock(s: any, lines: unknown, type: 'RECEIPT'|'ADMISSION_IS
   return clean;
 }
 
+function collectionResult(body: Record<string,any>,id:string,lossCount:number,missing:any[]){
+  return {
+    lossCount,
+    collectionId: id,
+    collectionNo: 'TG-' + String(id).slice(0,8).toUpperCase(),
+    missing,
+    patient: { medicalCode: body.medicalCode || '', fullName: body.fullName || '', department: body.departmentName || '' },
+    collector: body.collector,
+    deliverer: body.deliverer,
+    date: body.date,
+    reason: body.reason || 'Chưa xác định',
+    resolution: body.resolution || 'Tiếp tục xác minh và xử lý theo quy định của bệnh viện.'
+  };
+}
 export async function POST(request: Request) {
   try {
     const body = await request.json();
@@ -149,6 +163,21 @@ export async function POST(request: Request) {
       if (!body.medicalCode || !body.fullName || !body.departmentId) throw new Error('Thiếu mã KCB, họ tên hoặc khoa điều trị.');
       if (!body.issueDate || !body.issuer || !body.admissionDate) throw new Error('Thiếu ngày vào viện, ngày cấp hoặc nhân viên cấp.');
       const lines = cleanIssueLines(body.items);
+      if(process.env.LINEN_LIVE_V1==='on'){
+        const slipNo='CP-'+Date.now().toString(36).toUpperCase()+'-'+crypto.randomUUID().slice(0,8).toUpperCase();
+        const {data,error}=await userClient.rpc('linen_issue_v1',{p:{...body,items:lines,slipNo}});
+        if(error){
+          if(/KHÔNG ĐỦ TỒN KHO/i.test(error.message)){
+            const shortage=await describeStockShortage(userClient,lines);
+            if(shortage)throw new Error(shortage);
+          }
+          // Never retry a write via the legacy path after an ambiguous response.
+          if(!error.code)throw new Error('Chưa xác nhận được kết quả cấp phát. Hãy đối chiếu trước khi nhập lại.');
+          throw error;
+        }
+        if(!data?.slipNo)throw new Error('Chưa xác nhận được số phiếu. Hãy đối chiếu trước khi nhập lại.');
+        return ok(data);
+      }
       // Reject ordinary shortages before creating or reopening a patient.
       // The stock RPC still locks rows and verifies stock in its transaction.
       const shortage=await describeStockShortage(userClient,lines);
@@ -294,8 +323,6 @@ export async function POST(request: Request) {
         throw new Error('Vui lòng chọn bệnh nhân, ngày thu gom và nhân viên thu gom.');
       }
       if (!Array.isArray(body.items)) throw new Error('Danh sách đồ thu gom không hợp lệ.');
-      const { data: patient } = await s.from('patients').select('*').eq('id', body.patientId).eq('status', 'ACTIVE').single();
-      if (!patient) throw new Error('Không tìm thấy bệnh nhân đang điều trị.');
       const details = body.items.map((x: any) => ({
         collection_id: '',
         item_id: x.itemId,
@@ -306,6 +333,16 @@ export async function POST(request: Request) {
       if (details.some((x: any) => !x.item_id || !Number.isFinite(x.borrowed_qty) || x.borrowed_qty < 0 || !Number.isFinite(x.returned_qty) || x.returned_qty < 0 || x.returned_qty > x.borrowed_qty)) {
         throw new Error('Số lượng thu gom không hợp lệ: số trả không được lớn hơn số đang mượn.');
       }
+      if(process.env.LINEN_LIVE_V1==='on'){
+        const items=details.map((x:any)=>({itemId:x.item_id,borrowedQty:x.borrowed_qty,returnedQty:x.returned_qty}));
+        const {data,error}=await userClient.rpc('linen_collect_v1',{p:{...body,items}});
+        if(error?.code)throw error;
+        if(error||!data?.collectionId||!Array.isArray(data.missing)||data.missing.length!==data.lossCount)
+          throw new Error('Chưa xác nhận được kết quả thu gom. Hãy đối chiếu phiếu trước khi nhập lại.');
+        return ok(collectionResult(body,data.collectionId,data.lossCount,data.missing));
+      }
+      const { data: patient } = await s.from('patients').select('*').eq('id', body.patientId).eq('status', 'ACTIVE').single();
+      if (!patient) throw new Error('Không tìm thấy bệnh nhân đang điều trị.');
       const collection = await s.from('collections').insert({
         patient_id: patient.id,
         collection_date: body.date,
@@ -344,19 +381,10 @@ export async function POST(request: Request) {
         if (confirmed.error) throw partial;
       }
       auditLater(session.fullName, 'THU_GOM_RA_VIEN', 'PATIENT', patient.id, 'Thiếu ' + missing.length + ' loại');
-      return ok({
-        lossCount: missing.length,
-        collectionId: collection.data.id,
-        collectionNo: 'TG-' + String(collection.data.id).slice(0,8).toUpperCase(),
-        missing: collectionDetails.filter((x: any) => x.missing_qty > 0),
-        patient: { medicalCode: body.medicalCode || '', fullName: body.fullName || '', department: body.departmentName || '' },
-        collector: body.collector,
-        deliverer: body.deliverer,
-        date: body.date,
-        reason: body.reason || 'Chưa xác định',
-        resolution: body.resolution || 'Tiếp tục xác minh và xử lý theo quy định của bệnh viện.'
-      });
+      return ok(collectionResult(body,collection.data.id,missing.length,
+        collectionDetails.filter((x: any) => x.missing_qty > 0)));
     }
+
     if (action === 'saveLoss') {
       if (!body.itemId || !body.lossDate || Number(body.quantity) <= 0) throw new Error('Thiếu ngày, mặt hàng hoặc số lượng mất.');
       let patientId: string | null = body.patientId || null;
