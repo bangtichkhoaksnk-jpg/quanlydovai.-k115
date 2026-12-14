@@ -63,7 +63,10 @@ for(const screen of Object.keys(screens)){
  if(screen==='warehouse')assert.equal(requested.has('issueLines'),false);
  if(screen==='overview'){
   assert.equal(requested.has('inventoryLines'),false);
+  assert.equal(requested.has('issueLines'),false);
+ }
+ if(screen==='balances'){
   assert.equal(scoped.issuesByPatient.get('test').length,1201);
  }
 }
-console.log('All nine screen-specific requests passed');
+console.log('Screen-specific requests and separate balances passed');

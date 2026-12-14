@@ -32,8 +32,8 @@ function SmartItemInput({items,value,onChange,stock=false}:{items:AnyRow[],value
 
 function LinesEditor({items,lines,setLines,stock=false}:{items:AnyRow[],lines:Line[],setLines:(v:Line[])=>void,stock?:boolean}){const change=(i:number,key:keyof Line,value:any)=>setLines(lines.map((x,n)=>n===i?{...x,[key]:value}:x));return <><div className="table-wrap"><table><thead><tr><th>Mặt hàng</th><th>Số lượng</th><th>Thao tác</th></tr></thead><tbody>{lines.map((line,i)=><tr key={i}><td><SmartItemInput items={items} value={line.itemId} onChange={id=>change(i,'itemId',id)} stock={stock}/></td><td><input type="number" min="1" value={line.quantity} onChange={e=>change(i,'quantity',Number(e.target.value))}/></td><td><button type="button" className="btn danger" disabled={lines.length===1} onClick={()=>setLines(lines.filter((_,n)=>n!==i))}>Xóa</button></td></tr>)}</tbody></table></div><div className="actions"><button type="button" className="btn secondary" onClick={()=>setLines([...lines,{itemId:'',quantity:1}])}>＋ Thêm hàng</button></div></>}
 
-export default function DashboardApp({initialSession}:{initialSession:AnyRow}){
- const router=useRouter();const [data,setData]=useState<AnyRow|null>(null);const [tab,setTab]=useState('overview');const [toast,setToast]=useState('');const [error,setError]=useState('');const [saving,setSaving]=useState(false);const [refreshing,setRefreshing]=useState(false);const [sidebarOpen,setSidebarOpen]=useState(false);const savingRef=useRef(false);const loadSeqRef=useRef(0);
+export default function DashboardApp({initialSession,initialOverview}:{initialSession:AnyRow,initialOverview:AnyRow|null}){
+ const router=useRouter();const [data,setData]=useState<AnyRow|null>(initialOverview);const [tab,setTab]=useState('overview');const [toast,setToast]=useState('');const [error,setError]=useState('');const [saving,setSaving]=useState(false);const [refreshing,setRefreshing]=useState(false);const [sidebarOpen,setSidebarOpen]=useState(false);const savingRef=useRef(false);const loadSeqRef=useRef(0);
  const inflight=useRef<AbortController|null>(null);
  const [syncError,setSyncError]=useState('');
  const load=async(background=false)=>{
@@ -41,10 +41,10 @@ export default function DashboardApp({initialSession}:{initialSession:AnyRow}){
   inflight.current?.abort();
   const controller=new AbortController();
   inflight.current=controller;
-  const timeout=window.setTimeout(()=>controller.abort(),45000);
+  const timeout=window.setTimeout(()=>controller.abort(),tab==='overview'?15000:45000);
   setRefreshing(true);
   try{
-   const day=today();
+   const day=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Ho_Chi_Minh'}).format(new Date());
    const read=()=>readDashboard(query=>request('/api/data?'+query,{signal:controller.signal}),tab,day);
    const fresh=await read().catch((e:any)=>{
     if(e.message?.startsWith('Dữ liệu thay đổi'))return read();
@@ -60,7 +60,7 @@ export default function DashboardApp({initialSession}:{initialSession:AnyRow}){
    }
   }finally{window.clearTimeout(timeout);if(seq===loadSeqRef.current)setRefreshing(false)}
  };
- useEffect(()=>{load();return ()=>{++loadSeqRef.current;inflight.current?.abort()}},[tab]);useEffect(()=>{document.body.classList.toggle('menu-open',sidebarOpen);const close=(e:KeyboardEvent)=>{if(e.key==='Escape')setSidebarOpen(false)};window.addEventListener('keydown',close);return()=>{document.body.classList.remove('menu-open');window.removeEventListener('keydown',close)}},[sidebarOpen]);const notify=(m:string)=>{setToast(m);setTimeout(()=>setToast(''),3500)};
+ useEffect(()=>{if(!(tab==='overview'&&data===initialOverview&&initialOverview))void load();return ()=>{++loadSeqRef.current;inflight.current?.abort()}},[tab]);useEffect(()=>{document.body.classList.toggle('menu-open',sidebarOpen);const close=(e:KeyboardEvent)=>{if(e.key==='Escape')setSidebarOpen(false)};window.addEventListener('keydown',close);return()=>{document.body.classList.remove('menu-open');window.removeEventListener('keydown',close)}},[sidebarOpen]);const notify=(m:string)=>{setToast(m);setTimeout(()=>setToast(''),3500)};
  const doAction=async(name:string,payload:AnyRow|(()=>Promise<AnyRow>))=>{
   if(refreshing||syncError){const message='Cần đồng bộ xong trước khi lưu phiếu tiếp theo.';setError(message);throw new Error(message)}
   if(savingRef.current)throw new Error('Dữ liệu đang được lưu, vui lòng chờ hoàn tất.');
@@ -79,20 +79,37 @@ export default function DashboardApp({initialSession}:{initialSession:AnyRow}){
   <button type="button" className={`sidebar-backdrop ${sidebarOpen?'show':''}`} aria-label="Đóng menu" onClick={()=>setSidebarOpen(false)}/>
   <aside className={`sidebar ${sidebarOpen?'open':''}`} aria-label="Menu chức năng">
    <div className="sidebar-head"><div className="brand">QUẢN LÝ ĐỒ VẢI</div><button type="button" className="sidebar-close" aria-label="Đóng menu" onClick={()=>setSidebarOpen(false)}>✕</button></div>
-   <nav className="nav">{menus.map(m=><button key={m[0]} className={tab===m[0]?'active':''} onClick={()=>{if((m[0]==='reports'||m[0]==='settings')&&session.role!=='ADMIN'){setError('Chỉ người quản lý được mở mục này.');return}if(savingRef.current)return;if(tab!==m[0]){setSyncError('');setTab(m[0])}else if(!ready)void load();setError('');setSidebarOpen(false)}}>{m[1]}</button>)}</nav>
+   <nav className="nav">{menus.map(m=><button key={m[0]} className={tab===m[0]?'active':''} onClick={()=>{if((m[0]==='reports'||m[0]==='settings')&&session.role!=='ADMIN'){setError('Chỉ người quản lý được mở mục này.');return}if(savingRef.current)return;if(tab!==m[0]){setSyncError('');setData(null);setTab(m[0])}else if(!ready||tab==='overview')void load();setError('');setSidebarOpen(false)}}>{m[1]}</button>)}</nav>
   </aside>
   <main className="main">
-   <header className="topbar app-header"><div className="header-title"><button type="button" className="menu-toggle" aria-label="Mở menu" aria-expanded={sidebarOpen} onClick={()=>setSidebarOpen(true)}>☰</button><div><h1>{settings.APP_TITLE||'QUẢN LÝ ĐỒ VẢI'}</h1><div className="muted">{settings.HOSPITAL_NAME||'Bệnh viện Đa khoa 115 Nghệ An'} {settings.DEPARTMENT_NAME}</div></div></div><div className="user-area"><strong>{session.fullName}</strong><span>·</span><button className="btn secondary" onClick={logout}>Đăng xuất</button></div></header>{error&&!stockAlert&&<div className="alert error">{error}</div>}
+   <header className="topbar app-header"><div className="header-title"><button type="button" className="menu-toggle" aria-label="Mở menu" aria-expanded={sidebarOpen} onClick={()=>setSidebarOpen(true)}>☰</button><div><h1>{settings.APP_TITLE||'QUẢN LÝ ĐỒ VẢI'}</h1><div className="muted">{settings.HOSPITAL_NAME||'Bệnh viện Đa khoa 115 Nghệ An'} {settings.DEPARTMENT_NAME} · Bản 14.12 · 02</div></div></div><div className="user-area"><strong>{session.fullName}</strong><span>·</span><button className="btn secondary" onClick={logout}>Đăng xuất</button></div></header>{error&&!stockAlert&&<div className="alert error">{error}</div>}
  {stockAlert?<div className="stock-alert-backdrop" role="presentation"><section className="stock-alert-modal" role="alertdialog" aria-modal="true" aria-labelledby="stock-alert-title"><div className="stock-alert-icon" aria-hidden="true">!</div><div className="stock-alert-content"><h2 id="stock-alert-title">CẢNH BÁO KHÔNG ĐỦ HÀNG XUẤT</h2><p>{error}</p></div><button type="button" className="btn danger stock-alert-close" onClick={()=>setError('')}>Đóng cảnh báo</button></section></div>:null}
  {syncError&&<div role="alert" className="alert error">{syncError} <button type="button" className="btn" disabled={refreshing} onClick={()=>load(Boolean(ready))}>Đồng bộ lại</button></div>}
  {saving&&<div className="saving-overlay" role="status" aria-live="assertive"><div className="saving-box"><span className="saving-spinner" aria-hidden="true"/><strong>{refreshing?'Đã lưu · đang đồng bộ…':'Đang lưu dữ liệu…'}</strong><span>Hệ thống đang cập nhật, vui lòng không bấm lại.</span></div></div>}{refreshing&&!saving&&ready&&<div className="sync-status" role="status" aria-live="polite">Đang đồng bộ…</div>}
- {!ready&&!syncError&&<section className="card" role="status"><h2>{menus.find(m=>m[0]===tab)?.[1]}</h2><p>Đang tải dữ liệu mục này. Anh/chị có thể mở mục khác.</p><button type="button" className="btn secondary" onClick={()=>load()}>Tải lại</button></section>}
+ {!ready&&!syncError&&<section className="card" role="status"><h2>{menus.find(m=>m[0]===tab)?.[1]}</h2><p>Đang kết nối. Có thể chọn mục khác trong menu.</p><button type="button" className="btn secondary" onClick={()=>load()}>Tải lại</button></section>}
  {ready&&data&&<>{tab==='overview'&&<Overview data={data}/>} {tab==='issue'&&<Issue data={data} save={doAction}/>} {tab==='collection'&&<Collection data={data} save={doAction}/>} {tab==='warehouse'&&<Warehouse data={data} save={doAction}/>} {tab==='inventory'&&<Inventory data={data} save={doAction}/>} {tab==='losses'&&<Losses data={data} save={doAction}/>} {tab==='tracking'&&<Tracking data={data}/>} {tab==='reports'&&<Reports data={data}/>} {tab==='settings'&&<SettingsPanel data={data} save={doAction}/>}</>} {toast&&<div className="toast">{toast}</div>}<footer className="app-footer">Tận tâm – Tận tình – Nâng tầm chất lượng <span>Phạm Văn Tú</span></footer>
   </main>
  </div>
 }
 
 function Overview({data}:{data:AnyRow}){
+ const [balances,setBalances]=useState<AnyRow|null>(null);
+ const [balanceError,setBalanceError]=useState(false);
+ const [attempt,setAttempt]=useState(0);
+ useEffect(()=>{
+   const controller=new AbortController();
+   const timer=setTimeout(()=>controller.abort(),30000);
+   let current=true;
+   setBalances(null);setBalanceError(false);
+   readDashboard(q=>request('/api/data?'+q,{signal:controller.signal}),'balances',data.day)
+    .then(result=>{
+      if(result.session.id!==data.session.id)throw new Error('Session changed');
+      if(current)setBalances({...result,source:data});
+    })
+    .catch(()=>{if(current)setBalanceError(true)})
+    .finally(()=>clearTimeout(timer));
+   return ()=>{current=false;clearTimeout(timer);controller.abort()};
+ },[data,attempt]);
  const day=data.day,active=data.patients.filter((p:AnyRow)=>p.status==='ACTIVE');
  const admitted=data.patients.filter((x:AnyRow)=>x.admission_date===day).length;
  const discharged=data.patients.filter((x:AnyRow)=>x.discharge_date===day).length;
@@ -101,8 +118,8 @@ function Overview({data}:{data:AnyRow}){
  const collected=data.todayReturned.reduce((a:number,i:AnyRow)=>a+Number(i.returned_qty),0);
  const losses=data.losses.filter((x:AnyRow)=>x.loss_date===day).reduce((a:number,x:AnyRow)=>a+Number(x.quantity),0);
  const cards=[['Bệnh nhân hiện tại',active.length],['Vào viện hôm nay',admitted],['Ra viện hôm nay',discharged],['Đồ vải đã cấp',issuedLinen],['Đồ vải đã thu',collected],['Vật tư đã cấp',issuedSupply],['Thiếu/mất hôm nay',losses]];
- const byDept=data.departments.filter((d:AnyRow)=>d.active).map((d:AnyRow)=>{const ps=active.filter((p:AnyRow)=>p.department_id===d.id);const expected=ps.reduce((sum:number,p:AnyRow)=>sum+borrowedFor(data,p.id).reduce((a:number,x:any)=>a+Number(x.borrowedQty),0),0);return {...d,patients:ps.length,expected}});
- return <><h2>TỔNG QUAN HÔM NAY</h2><div className="grid kpis">{cards.map(x=><div className="kpi" key={x[0]}><strong>{x[1]}</strong><span>{x[0]}</span></div>)}</div><section className="card section-gap"><h2>Tổng hợp theo khoa</h2><div className="table-wrap"><table><thead><tr><th>Mã khoa</th><th>Khoa</th><th>Bệnh nhân đang điều trị</th><th>Đồ đang ở bệnh nhân</th></tr></thead><tbody>{byDept.map((x:AnyRow)=><tr key={x.id}><td>{x.code}</td><td>{x.name}</td><td>{x.patients}</td><td>{x.expected}</td></tr>)}</tbody></table></div></section></>}
+ const byDept=data.departments.filter((d:AnyRow)=>d.active).map((d:AnyRow)=>{const ps=active.filter((p:AnyRow)=>p.department_id===d.id);const expected=balances?.source===data?ps.reduce((sum:number,p:AnyRow)=>sum+borrowedFor(balances!,p.id).reduce((a:number,x:any)=>a+Number(x.borrowedQty),0),0):'—';return {...d,patients:ps.length,expected}});
+ return <><h2>TỔNG QUAN HÔM NAY</h2><div className="grid kpis">{cards.map(x=><div className="kpi" key={x[0]}><strong>{x[1]}</strong><span>{x[0]}</span></div>)}</div><section className="card section-gap"><h2>Tổng hợp theo khoa</h2>{balances?.source!==data&&<div role="status">{balanceError?'Chưa xác nhận được số đồ đang mượn.':'Đang đối chiếu đồ đang mượn…'} {balanceError&&<button className="btn secondary" onClick={()=>setAttempt(n=>n+1)}>Thử lại</button>}</div>}<div className="table-wrap"><table><thead><tr><th>Mã khoa</th><th>Khoa</th><th>Bệnh nhân đang điều trị</th><th>Đồ đang ở bệnh nhân</th></tr></thead><tbody>{byDept.map((x:AnyRow)=><tr key={x.id}><td>{x.code}</td><td>{x.name}</td><td>{x.patients}</td><td>{x.expected}</td></tr>)}</tbody></table></div></section></>}
 
 function Issue({data,save}:{data:AnyRow,save:Function}){
  const [search,setSearch]=useState('');const [selected,setSelected]=useState<AnyRow|null>(null);const [image,setImage]=useState<File|null>(null);const [lines,setLines]=useState<Line[]>([{itemId:'',quantity:1}]);

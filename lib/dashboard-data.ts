@@ -5,7 +5,8 @@ const changed = 'Dữ liệu thay đổi trong khi tải. Vui lòng đồng bộ
 
 const active=['patients','items','departments','issues','issueLines','collections','collectionLines'];
 export const screens:Record<string,string[]>={
-  overview:[...active,'todayIssued','todayReturned','losses'],
+  overview:['patients','items','departments','todayIssued','todayReturned','losses'],
+  balances:['issues','issueLines','collections','collectionLines'],
   issue:[...active,'stock','staff','packages','packageItems'],
   collection:[...active,'staff'],
   warehouse:['stock','items','staff','patients'],
