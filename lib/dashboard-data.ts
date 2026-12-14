@@ -3,13 +3,29 @@ type Page = {rows:Row[],total:number};
 type Batch = {session:Row,pages:Record<string,Page>};
 const changed = 'Dữ liệu thay đổi trong khi tải. Vui lòng đồng bộ lại.';
 
-export async function readDashboard(fetchPage:(query:string)=>Promise<Batch>) {
+const active=['patients','items','departments','issues','issueLines','collections','collectionLines'];
+export const screens:Record<string,string[]>={
+  overview:[...active,'todayIssued','todayReturned','losses'],
+  issue:[...active,'stock','staff','packages','packageItems'],
+  collection:[...active,'staff'],
+  warehouse:['stock','items','staff','patients'],
+  inventory:[...active,'staff','inventories','inventoryLines'],
+  losses:['staff','items','losses'],
+  tracking:['patients','departments'],
+  reports:['items','issues','issueLines','transactions'],
+  settings:['departments','staff','items','packages','packageItems']
+};
+
+export async function readDashboard(fetchPage:(query:string)=>Promise<Batch>,screen?:string,day?:string) {
   const data:Row = {};
   const totals = new Map<string,number>();
   const seen = new Map<string,Set<string>>();
   let query = new URLSearchParams({v:'2'});
+  if(screen){
+    for(const key of ['settings',...screens[screen]])query.set(key,'0');
+  }
   do {
-    const {session,pages} = await fetchPage(query.toString());
+    const {session,pages} = await fetchPage(query.toString()+(screen?'&screen='+screen+'&day='+day:''));
     if (data.session && (data.session.id!==session.id || data.session.role!==session.role)) throw new Error(changed);
     data.session=session;
     for (const key of query.keys()) if(key!=='v' && !pages[key]) throw new Error(changed);
@@ -32,8 +48,9 @@ export async function readDashboard(fetchPage:(query:string)=>Promise<Batch>) {
     }
   } while(query.size>1);
 
-  const items=new Map<string,Row>(data.items.map((r:Row)=>[r.id,r]));
+  const items=new Map<string,Row>((data.items||[]).map((r:Row)=>[r.id,r]));
   function join(parent:string,lines:string,field:string,fk:string) {
+    if(!data[parent]&&!data[lines])return;
     const parents=new Map<string,Row>();
     for (const row of data[parent]) { row[field]=[]; parents.set(row.id,row); }
     for (const row of data[lines]) {
@@ -47,13 +64,27 @@ export async function readDashboard(fetchPage:(query:string)=>Promise<Batch>) {
   join('issues','issueLines','issue_items','slip_id');
   join('collections','collectionLines','collection_items','collection_id');
   join('inventories','inventoryLines','inventory_items','inventory_id');
-  const stock:Row[]=data.stock;
+  const stock:Row[]=data.stock||[];
   const sum=(type:string)=>stock.filter(r=>r.catalog_items?.item_type===type).reduce((n,r)=>n+Number(r.quantity),0);
   data.summary={
-    activePatients:data.patients.filter((r:Row)=>r.status==='ACTIVE').length,
+    activePatients:(data.patients||[]).filter((r:Row)=>r.status==='ACTIVE').length,
     totalLinen:sum('LINEN'),totalSupply:sum('SUPPLY'),
     lowCount:stock.filter(r=>Number(r.quantity)<=Number(r.warning_level)).length,
     outCount:stock.filter(r=>Number(r.quantity)<=0).length
   };
+  if(screen==='overview'){
+    data.day=day;
+    for(const line of data.todayIssued)line.catalog_items=items.get(line.item_id);
+  }
+  if(data.issues && data.collections){
+    for(const name of ['issues','collections']){
+      const index=new Map<string,Row[]>();
+      for(const row of data[name]){
+        if(!index.has(row.patient_id))index.set(row.patient_id,[]);
+        index.get(row.patient_id)!.push(row);
+      }
+      data[name+'ByPatient']=index;
+    }
+  }
   return data;
 }
