@@ -1,7 +1,7 @@
 import { db } from '@/lib/supabase';
 
 // Server only. Call after session validation; never send the service credential to the browser.
-export async function loadPages(params:URLSearchParams,signal?:AbortSignal){
+export async function loadPages(params:URLSearchParams,signal?:AbortSignal,period?:{from:string,to:string}){
     const s=db();
     // Only allow fixed projections. Every sort ends in a unique key.
     const tables: Record<string, () => any> = {
@@ -31,7 +31,7 @@ export async function loadPages(params:URLSearchParams,signal?:AbortSignal){
       tables.todayIssued=()=>select('issue_items','id,item_id,quantity,issue_slips!inner(issue_date)').eq('issue_slips.issue_date',day).order('id');
       tables.todayReturned=()=>select('collection_items','id,returned_qty,collections!inner(collection_date)').eq('collections.collection_date',day).order('id');
       tables.losses=()=>select('losses','id,loss_date,quantity').eq('loss_date',day).order('id');
-    }else if(screen && ['warehouse','issue','collection','inventory'].includes(screen)){
+    }else if(screen && ['desk','warehouse','issue','collection','inventory'].includes(screen)){
       tables.patients=()=>recent('patients','*,departments(name)').eq('status','ACTIVE');
     }
     if(screen && ['overview','balances','issue','collection','inventory'].includes(screen)){
@@ -50,6 +50,25 @@ export async function loadPages(params:URLSearchParams,signal?:AbortSignal){
       tables.issues=()=>recent('issue_slips','id,patient_id,issue_date,created_at');
       tables.issueLines=()=>select('issue_items','id,item_id,quantity,slip_id').order('id');
       tables.transactions=()=>recent('warehouse_transactions','id,created_at,transaction_date,transaction_type,item_id,in_qty,out_qty,balance_after,performed_by,catalog_items(name,code,unit,item_type)');
+    }
+    if(period && (period.from || period.to)){
+      const {from,to}=period;
+      const dates=(query:any,column:string)=>{
+        if(from)query=query.gte(column,from);
+        if(to)query=query.lte(column,to);
+        return query;
+      };
+      if(screen==='reports'){
+        tables.issues=()=>dates(recent('issue_slips','id,issue_date,created_at'),'issue_date');
+        tables.issueLines=()=>dates(select('issue_items','id,item_id,quantity,slip_id,issue_slips!inner(issue_date)').order('id'),'issue_slips.issue_date');
+        tables.transactions=()=>dates(recent('warehouse_transactions','id,created_at,transaction_date,transaction_type,item_id,in_qty,out_qty,balance_after,performed_by,catalog_items(name,code,unit,item_type)'),'transaction_date');
+      }
+      if(screen==='tracking'){
+        const match=(column:string)=>from&&to?'and('+column+'.gte.'+from+','+column+'.lte.'+to+')':
+          column+(from?'.gte.'+from:'.lte.'+to);
+        tables.patients=()=>recent('patients','id,medical_code,full_name,department_id,departments(name),status,admission_date,discharge_date,created_at')
+          .or(['status.eq.ACTIVE',match('admission_date'),match('discharge_date')].join(','));
+      }
     }
     const desc = {ascending:false};
     function select(table:string, fields='*') {

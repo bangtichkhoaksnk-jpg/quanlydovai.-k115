@@ -410,10 +410,17 @@ export async function POST(request: Request) {
 
     if (action === 'updateInventory') {
       if (!body.inventoryId || !Array.isArray(body.items) || !body.items.length) throw new Error('Thiếu chi tiết kiểm kê cần sửa.');
+      if(body.items.some((row:any)=>!row.id || ![row.expectedQty,row.actualQty].every(n=>Number.isFinite(n)&&n>=0))){
+        throw new Error('Số lượng kiểm kê không hợp lệ.');
+      }
       for (const row of body.items) {
-        if (!row.id || Number(row.expectedQty) < 0 || Number(row.actualQty) < 0) throw new Error('Số lượng kiểm kê không hợp lệ.');
-        const updated = await s.from('inventory_items').update({ expected_qty: Number(row.expectedQty), actual_qty: Number(row.actualQty) }).eq('id', row.id).eq('inventory_id', body.inventoryId).select('id').single();
-        if (updated.error) throw updated.error;
+        const query=s.from('inventory_items').update({expected_qty:row.expectedQty,actual_qty:row.actualQty})
+          .eq('id',row.id).eq('inventory_id',body.inventoryId);
+        if(row.previousExpected!=null)query.eq('expected_qty',row.previousExpected);
+        if(row.previousActual!=null)query.eq('actual_qty',row.previousActual);
+        const updated=await query.select('id').maybeSingle();
+        if(updated.error)throw updated.error;
+        if(!updated.data)throw new Error('Chi tiết đã thay đổi. Hãy làm mới để đối chiếu các dòng trước khi lưu tiếp.');
       }
       await audit(session.fullName, 'SUA_KIEM_KE', 'INVENTORY', body.inventoryId, JSON.stringify(body.items));
       return ok(true);

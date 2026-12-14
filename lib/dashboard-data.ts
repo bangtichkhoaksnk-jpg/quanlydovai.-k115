@@ -6,6 +6,8 @@ const changed = 'Dữ liệu thay đổi trong khi tải. Vui lòng đồng bộ
 const active=['patients','items','departments','issues','issueLines','collections','collectionLines'];
 const classic=[...active,'stock','staff','packages','packageItems','inventories','inventoryLines','losses'];
 export const screens:Record<string,string[]>={
+  desk:['patients','staff','stock','items','departments','packages','packageItems'],
+  stocktakes:['items','inventories','inventoryLines'],
   classic,classicAdmin:[...classic,'transactions'],
   overview:['patients','items','departments','todayIssued','todayReturned','losses'],
   balances:['issues','issueLines','collections','collectionLines'],
@@ -92,8 +94,9 @@ export async function readDashboard(fetchPage:(query:string)=>Promise<Batch>,scr
   return data;
 }
 
-export async function fetchScreen(screen:string,day:string,signal:AbortSignal){
+export async function fetchScreen(screen:string,day:string,signal:AbortSignal,period?:{from:string,to:string}){
   const params=new URLSearchParams({v:'3',screen,day});
+  if(period){params.set('from',period.from);params.set('to',period.to)}
   const res=await fetch('/api/data?'+params,{credentials:'same-origin',cache:'no-store',signal});
   if(res.status===401)throw new Error('Phiên đăng nhập đã hết hạn.');
   if(res.status===403)throw new Error('Chỉ người quản lý được mở mục này.');
@@ -117,4 +120,29 @@ export async function fetchScreen(screen:string,day:string,signal:AbortSignal){
   },screen,day);
   if(i!==result.batches.length)throw new Error(changed);
   return data;
+}
+
+// Reuse the same readmission and return rules on the server and in the browser.
+function rowTime(row:Row,dateKey:string){
+ const raw=row?.created_at||row?.[dateKey];
+ if(!raw)return 0;
+ const text=String(raw);
+ return new Date(text.includes('T')?text:text+'T23:59:59').getTime();
+}
+function currentEpisodeCutoff(data:Row,patientId:string){
+ const completed=(data.collectionsByPatient.get(patientId)||[]).filter((c:Row)=>c.patient_id===patientId&&Boolean(c.discharged)).sort((a:Row,b:Row)=>rowTime(b,'collection_date')-rowTime(a,'collection_date'))[0];
+ return completed?rowTime(completed,'collection_date'):null;
+}
+export function borrowedFor(data:Row,patientId:string){
+ if(data.loans)return data.loans.get(patientId)||[];
+ const cutoff=currentEpisodeCutoff(data,patientId);
+ const result=new Map<string,number>();
+ (data.issuesByPatient.get(patientId)||[]).filter((s:Row)=>s.patient_id===patientId&&(cutoff===null||rowTime(s,'issue_date')>cutoff)).forEach((s:Row)=>(s.issue_items||[]).forEach((x:Row)=>result.set(x.item_id,(result.get(x.item_id)||0)+Number(x.quantity))));
+ (data.collectionsByPatient.get(patientId)||[]).filter((c:Row)=>c.patient_id===patientId&&(cutoff===null||rowTime(c,'collection_date')>cutoff)).forEach((c:Row)=>(c.collection_items||[]).forEach((x:Row)=>result.set(x.item_id,(result.get(x.item_id)||0)-Number(x.returned_qty))));
+ return [...result].filter(x=>x[1]>0).map(([itemId,qty])=>({itemId,borrowedQty:qty,returnedQty:qty}));
+}
+
+export function compactLoans(data:Row){
+  const ids=new Set<string>(data.issuesByPatient.keys());
+  return Array.from(ids,id=>[id,borrowedFor(data,id)] as const);
 }

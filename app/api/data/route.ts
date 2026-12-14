@@ -9,13 +9,17 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
   try {
+    const started=Date.now();
     const params = new URL(request.url).searchParams;
     const screen=params.get('screen')||'';
     const session = await requireSession(screen==='reports'||screen==='settings'||screen==='classicAdmin');
+    const authTime=Date.now()-started;
     const s = db();
     if(params.get('v')==='3'){
       const day=params.get('day')||'';
       if(!Object.hasOwn(screens,screen)||!/^\d{4}-\d{2}-\d{2}$/.test(day))throw new Error('Mục hoặc ngày không hợp lệ.');
+      const from=params.get('from')||'',to=params.get('to')||'';
+      if([from,to].some(d=>d&&!/^\d{4}-\d{2}-\d{2}$/.test(d)) || (from&&to&&from>to))throw new Error('Khoảng ngày không hợp lệ.');
       const abort=new AbortController();
       const signal=AbortSignal.any([request.signal,abort.signal]);
       const encoder=new TextEncoder();
@@ -28,12 +32,14 @@ export async function GET(request: Request) {
           try{
             send('{"session":'+JSON.stringify({id,fullName,role})+',"batches":[');
             let first=true;
-            for await(const pages of batches(screen,day,p=>loadPages(p,signal))){
+            for await(const pages of batches(screen,day,p=>loadPages(p,signal,{from,to}))){
               signal.throwIfAborted();
               send((first?'':',')+JSON.stringify(pages));
               first=false;
             }
             send('],"complete":true}');
+            const elapsed=Date.now()-started;
+            if(elapsed>2000)console.info('slow_dashboard_read',{screen,authMs:authTime,readMs:elapsed-authTime});
           }catch(e){
             if(signal.aborted)return;
             const changed=e instanceof Error && e.message==='changed';

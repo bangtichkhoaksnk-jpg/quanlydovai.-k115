@@ -102,3 +102,17 @@ try{
  await assert.rejects(read(),/quản lý/);
  console.log('Complete, missing, interrupted, expired and forbidden response checks passed');
 }finally{globalThis.fetch=originalFetch}
+
+// A new admission must not inherit the previous stay's outstanding balance.
+const {borrowedFor,compactLoans}=await import('../lib/dashboard-data.ts');
+const issue=(time,quantity)=>({patient_id:'p',created_at:time,issue_items:[{item_id:'linen',quantity}]});
+const returned=(time,qty,discharged)=>({patient_id:'p',created_at:time,discharged,collection_items:[{item_id:'linen',returned_qty:qty}]});
+const history={
+ issuesByPatient:new Map([['p',[issue('2026-12-01T00:00:00Z',20),issue('2026-12-10T01:00:00Z',8)]]]),
+ collectionsByPatient:new Map([['p',[returned('2026-12-05T01:00:00Z',2,true),returned('2026-12-11T00:00:00Z',5,false)]]])
+};
+const compact={loans:new Map(compactLoans(history))};
+assert.deepEqual(borrowedFor(compact,'p'),borrowedFor(history,'p'));
+assert.deepEqual(borrowedFor(compact,'p'),[{itemId:'linen',borrowedQty:3,returnedQty:3}]);
+assert.deepEqual(borrowedFor(compact,'q'),[]);
+console.log('Compact loan balances match returns and readmissions');
