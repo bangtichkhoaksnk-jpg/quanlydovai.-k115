@@ -42,8 +42,12 @@ export async function loadPages(params:URLSearchParams,signal?:AbortSignal){
       tables.collectionLines=()=>select('collection_items','id,item_id,returned_qty,collection_id,collections!inner(patients!inner(status))')
         .eq('collections.patients.status','ACTIVE').order('id');
     }
-    if(screen==='reports'){
-      tables.issues=()=>recent('issue_slips','id,issue_date,created_at');
+    if(screen==='classic'||screen==='classicAdmin'){
+      tables.collections=()=>recent('collections','id,patient_id,collection_date,created_at,discharged');
+      tables.collectionLines=()=>select('collection_items','id,item_id,returned_qty,collection_id').order('id');
+    }
+    if(screen==='reports'||screen==='classic'||screen==='classicAdmin'){
+      tables.issues=()=>recent('issue_slips','id,patient_id,issue_date,created_at');
       tables.issueLines=()=>select('issue_items','id,item_id,quantity,slip_id').order('id');
       tables.transactions=()=>recent('warehouse_transactions','id,created_at,transaction_date,transaction_type,item_id,in_qty,out_qty,balance_after,performed_by,catalog_items(name,code,unit,item_type)');
     }

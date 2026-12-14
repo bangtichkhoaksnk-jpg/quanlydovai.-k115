@@ -4,7 +4,9 @@ type Batch = {session:Row,pages:Record<string,Page>};
 const changed = 'Dữ liệu thay đổi trong khi tải. Vui lòng đồng bộ lại.';
 
 const active=['patients','items','departments','issues','issueLines','collections','collectionLines'];
+const classic=[...active,'stock','staff','packages','packageItems','inventories','inventoryLines','losses'];
 export const screens:Record<string,string[]>={
+  classic,classicAdmin:[...classic,'transactions'],
   overview:['patients','items','departments','todayIssued','todayReturned','losses'],
   balances:['issues','issueLines','collections','collectionLines'],
   issue:[...active,'stock','staff','packages','packageItems'],

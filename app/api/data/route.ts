@@ -11,7 +11,7 @@ export async function GET(request: Request) {
   try {
     const params = new URL(request.url).searchParams;
     const screen=params.get('screen')||'';
-    const session = await requireSession(screen==='reports'||screen==='settings');
+    const session = await requireSession(screen==='reports'||screen==='settings'||screen==='classicAdmin');
     const s = db();
     if(params.get('v')==='3'){
       const day=params.get('day')||'';

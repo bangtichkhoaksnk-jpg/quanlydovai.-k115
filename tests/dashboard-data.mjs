@@ -58,7 +58,7 @@ for(const screen of Object.keys(screens)){
   }
   return {session:{id:'test',role:'ADMIN'},pages};
  },screen,'2026-12-14');
- if(screen==='reports')assert.equal(scoped.transactions.length,3021);
+ if(screen==='reports'||screen==='classicAdmin')assert.equal(scoped.transactions.length,3021);
  else assert.equal(requested.has('transactions'),false);
  if(screen==='warehouse')assert.equal(requested.has('issueLines'),false);
  if(screen==='overview'){

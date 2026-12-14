@@ -91,9 +91,9 @@ async function describeStockShortage(s: any, lines: Line[]): Promise<string | nu
   return `KHÔNG ĐỦ TỒN KHO: ${label}; tồn ${stock} ${unit}, cần ${shortage.quantity} ${unit}.`.replace(/  +/g, ' ').trim();
 }
 
-async function changeStock(s: any, lines: unknown, type: 'RECEIPT'|'ADMISSION_ISSUE'|'EMERGENCY_ISSUE', meta: Record<string, any>) {
+async function changeStock(s: any, lines: unknown, type: 'RECEIPT'|'ADMISSION_ISSUE'|'EMERGENCY_ISSUE', meta: Record<string, any>, prechecked=false) {
   const clean = cleanStockLines(lines);
-  if (type !== 'RECEIPT') {
+  if (type !== 'RECEIPT' && !prechecked) {
     const shortage = await describeStockShortage(s, clean);
     if (shortage) throw new Error(shortage);
   }
@@ -149,6 +149,10 @@ export async function POST(request: Request) {
       if (!body.medicalCode || !body.fullName || !body.departmentId) throw new Error('Thiếu mã KCB, họ tên hoặc khoa điều trị.');
       if (!body.issueDate || !body.issuer || !body.admissionDate) throw new Error('Thiếu ngày vào viện, ngày cấp hoặc nhân viên cấp.');
       const lines = cleanIssueLines(body.items);
+      // Reject ordinary shortages before creating or reopening a patient.
+      // The stock RPC still locks rows and verifies stock in its transaction.
+      const shortage=await describeStockShortage(userClient,lines);
+      if(shortage)throw new Error(shortage);
       const medicalCode = String(body.medicalCode).trim();
       const patientValues = {
         full_name: String(body.fullName).trim(),
@@ -206,17 +210,16 @@ export async function POST(request: Request) {
           department: body.departmentName || null,
           performedBy: body.issuer,
           note: body.note || body.packageName || null,
-        });
+        },true);
       } catch (error) {
-        if (!existingPatient) {
-          await s.from('patients').delete().eq('id', patient.id);
-        }
-        throw error;
+        // An interrupted RPC can have committed. Never erase the patient's record.
+        const detail=error instanceof Error?error.message:'Chưa xác nhận được giao dịch kho.';
+        throw new Error(detail+' Hồ sơ đã được giữ lại. Hãy đối chiếu giao dịch kho và phiếu cấp trước khi nhập lại.');
       }
 
       try {
       if (!slipData) {
-        const slipNo = 'CP-' + Date.now().toString(36).toUpperCase();
+        const slipNo = 'CP-' + Date.now().toString(36).toUpperCase()+'-'+crypto.randomUUID().slice(0,8).toUpperCase();
         const slip = await s.from('issue_slips').insert({
           slip_no: slipNo,
           patient_id: patient.id,
@@ -234,14 +237,25 @@ export async function POST(request: Request) {
       if (!slipData) throw new Error('Không tạo được phiếu cấp phát.');
       const issueRows = lines.map(line => ({ slip_id: slipData!.id, item_id: line.itemId, quantity: line.quantity }));
       if (newSlip) {
-        const savedItems = await s.from('issue_items').insert(issueRows);
-        if (savedItems.error) throw savedItems.error;
+        const savedItems = await s.from('issue_items').insert(issueRows,{count:'exact'}).select('id');
+        if (savedItems.error || savedItems.count!==issueRows.length) throw new Error('Chưa đủ dòng cấp phát.');
       } else {
-        const oldItems = await s.from('issue_items').select('id,item_id,quantity').eq('slip_id', slipData.id);
-        if (oldItems.error) throw oldItems.error;
+        const existing=new Map<string,{id:string,quantity:number}>();
+        let offset=0;
+        let total:number|undefined;
+        do {
+          const page=await s.from('issue_items').select('id,item_id,quantity',{count:'exact'})
+            .eq('slip_id',slipData.id).order('id').range(offset,offset+749);
+          if(page.error)throw page.error;
+          if(page.count==null || (total!==undefined && page.count!==total) ||
+             (!page.data.length && offset<page.count))throw new Error('Phiếu đã thay đổi.');
+          total=Number(page.count);
+          for(const row of page.data)existing.set(row.item_id,row);
+          offset+=page.data.length;
+        }while(offset<total);
         const inserts: typeof issueRows = [];
         const updates = issueRows.flatMap(line => {
-          const current = (oldItems.data || []).find((item: any) => item.item_id === line.item_id);
+          const current = existing.get(line.item_id);
           if (!current) { inserts.push(line); return []; }
           return [incrementIssued(s,current,line.quantity)];
         });
@@ -249,8 +263,8 @@ export async function POST(request: Request) {
         const updateError = updateResults.find(result => result.error)?.error;
         if (updateError) throw updateError;
         if (inserts.length) {
-          const inserted = await s.from('issue_items').insert(inserts);
-          if (inserted.error) throw inserted.error;
+          const inserted = await s.from('issue_items').insert(inserts,{count:'exact'}).select('id');
+          if (inserted.error || inserted.count!==inserts.length) throw new Error('Chưa đủ dòng cấp thêm.');
         }
       }
 
@@ -368,9 +382,12 @@ export async function POST(request: Request) {
 
     if (action === 'deleteLoss') {
       if (!body.lossId) throw new Error('Không xác định được bản ghi mất đồ cần hủy.');
-      const current = await s.from('losses').select('id,item_id,patient_id,collection_id,loss_date,quantity,reason,resolution').eq('id', body.lossId).single();
+      const current = await s.from('losses').select('*').eq('id', body.lossId).single();
       if (current.error) throw current.error;
-      const removed = await s.from('losses').delete().eq('id', body.lossId);
+      const backup=await s.from('audit_logs').insert({user_name:session.fullName, action:'TRUOC_HUY_MAT_DO',
+        entity:'LOSS',entity_id:body.lossId,detail:JSON.stringify(current.data)});
+      if(backup.error)throw new Error('Chưa lưu được thông tin đối chiếu. Bản ghi mất đồ vẫn được giữ nguyên.');
+      const removed = await s.from('losses').delete().eq('id', body.lossId).select('id').single();
       if (removed.error) throw removed.error;
       await audit(session.fullName, 'HUY_MAT_DO', 'LOSS', body.lossId, JSON.stringify(current.data));
       return ok(true);
@@ -385,7 +402,7 @@ export async function POST(request: Request) {
       const inv = await s.from('inventories').insert({ department_id: body.scope === 'DEPARTMENT' ? body.departmentId : null, scope: body.scope, performed_by: body.performedBy, patient_count: patientResult.count, note: body.note }).select().single();
       if (inv.error) throw inv.error;
       const rows = body.items.map((x: any) => ({ inventory_id: inv.data.id, item_id: x.itemId, expected_qty: Number(x.expectedQty), actual_qty: Number(x.actualQty) }));
-      const details = await s.from('inventory_items').insert(rows); if (details.error) throw new Error('Đã tạo phiếu kiểm kê '+inv.data.id+' nhưng chưa lưu đủ chi tiết. Kiểm tra trước khi nhập lại.');
+      const details = await s.from('inventory_items').insert(rows,{count:'exact'}).select('id'); if (details.error || details.count!==rows.length) throw new Error('Đã tạo phiếu kiểm kê '+inv.data.id+' nhưng chưa lưu đủ chi tiết. Kiểm tra trước khi nhập lại.');
       await audit(session.fullName, 'KIEM_KE_CHI_TIET', 'INVENTORY', inv.data.id, JSON.stringify(body.patientItems || []));
       auditLater(session.fullName, 'KIEM_KE', 'INVENTORY', inv.data.id, body.scope);
       return ok({ patientCount: patientResult.count });
