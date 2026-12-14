@@ -4,42 +4,64 @@ import { fail, ok } from '@/lib/http';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const session = await requireSession();
     const s = db();
-    const [settings, departments, staff, items, packages, packageItems, patients, stock, transactions, losses, issues, collections, inventories, inventoryAudits] = await Promise.all([
-      s.from('settings').select('*').order('key'),
-      s.from('departments').select('*').order('sort_order'),
-      s.from('staff').select('*').order('full_name'),
-      s.from('catalog_items').select('*').order('sort_order'),
-      s.from('issue_packages').select('*').order('sort_order'),
-      s.from('issue_package_items').select('*'),
-      s.from('patients').select('*,departments(name)').order('created_at', { ascending: false }),
-      s.from('warehouse_stock').select('*,catalog_items(*)').order('updated_at', { ascending: false }),
-      s.from('warehouse_transactions').select('*,catalog_items(name,code,unit,item_type),patients(medical_code,full_name)').order('created_at', { ascending: false }).limit(300),
-      s.from('losses').select('*,patients(medical_code,full_name),catalog_items(name,code,unit)').order('loss_date', { ascending: false }).limit(500),
-      s.from('issue_slips').select('*,patients(medical_code,full_name,departments(name)),issue_items(*,catalog_items(*))').order('created_at', { ascending: false }).limit(500),
-      s.from('collections').select('*,collection_items(*,catalog_items(*))').order('created_at',{ascending:false}).limit(500),
-      s.from('inventories').select('*,departments(name),inventory_items(*,catalog_items(code,name,unit))').order('inventory_time',{ascending:false}).limit(500),
-      s.from('audit_logs').select('entity_id,detail').eq('action','KIEM_KE_CHI_TIET').order('created_at',{ascending:false}).limit(500)
-    ]);
-    const errors = [settings, departments, staff, items, packages, packageItems, patients, stock, transactions, losses, issues, collections, inventories, inventoryAudits].map(x => x.error).filter(Boolean);
-    if (errors.length) throw errors[0];
-    const activePatients = (patients.data || []).filter((p: any) => p.status === 'ACTIVE');
-    const stockRows: any[] = stock.data || [];
-    const summary = {
-      activePatients: activePatients.length,
-      totalLinen: stockRows.filter((r: any) => r.catalog_items?.item_type === 'LINEN').reduce((a: number, r: any) => a + Number(r.quantity), 0),
-      totalSupply: stockRows.filter((r: any) => r.catalog_items?.item_type === 'SUPPLY').reduce((a: number, r: any) => a + Number(r.quantity), 0),
-      lowCount: stockRows.filter((r: any) => Number(r.quantity) <= Number(r.warning_level)).length,
-      outCount: stockRows.filter((r: any) => Number(r.quantity) <= 0).length
+    const params = new URL(request.url).searchParams;
+    if (params.get('v') !== '2') throw new Error('Hãy tải lại trang để dùng phiên bản đồng bộ mới.');
+    const inventory=params.get('inventory');
+    if (inventory) {
+      const result=await s.from('audit_logs').select('detail').eq('action','KIEM_KE_CHI_TIET')
+        .eq('entity_id',inventory).order('created_at',{ascending:false}).order('id',{ascending:false}).limit(1).maybeSingle();
+      if (result.error) throw result.error;
+      if (!result.data) throw new Error('Không có bản lưu chi tiết bệnh nhân của phiếu này.');
+      const rows=JSON.parse(result.data.detail);
+      if (!Array.isArray(rows)) throw new Error('Bản lưu chi tiết không hợp lệ.');
+      const response=ok(rows);
+      response.headers.set('Cache-Control','private, no-store');
+      return response;
+    }
+    // Only allow fixed projections. Every sort ends in a unique key.
+    const tables: Record<string, () => any> = {
+      settings: () => select('settings').order('key'),
+      departments: () => select('departments').order('sort_order').order('id'),
+      staff: () => select('staff').order('full_name').order('id'),
+      items: () => select('catalog_items').order('sort_order').order('id'),
+      packages: () => select('issue_packages').order('sort_order').order('id'),
+      packageItems: () => select('issue_package_items').order('package_id').order('item_id'),
+      patients: () => recent('patients','*,departments(name)'),
+      stock: () => select('warehouse_stock','*,catalog_items(*)').order('updated_at',desc).order('item_id'),
+      transactions: () => recent('warehouse_transactions','*,catalog_items(name,code,unit,item_type),patients(medical_code,full_name)'),
+      losses: () => recent('losses','*,patients(medical_code,full_name),catalog_items(name,code,unit)','loss_date'),
+      issues: () => recent('issue_slips','*,patients(medical_code,full_name,departments(name))'),
+      issueLines: () => select('issue_items').order('id'),
+      collections: () => recent('collections'),
+      collectionLines: () => select('collection_items').order('id'),
+      inventories: () => recent('inventories','*,departments(name)','inventory_time'),
+      inventoryLines: () => select('inventory_items').order('id'),
     };
-    const snapshots = new Map((inventoryAudits.data || []).map((row: any) => {
-      try { return [row.entity_id, JSON.parse(row.detail || '[]')]; }
-      catch { return [row.entity_id, []]; }
+    const desc = {ascending:false};
+    function select(table:string, fields='*') {
+      return s.from(table).select(fields,{count:'exact'});
+    }
+    function recent(table:string, fields='*', sort='created_at') {
+      return select(table,fields).order(sort,desc).order('id',desc);
+    }
+    const entries = [...params.entries()].filter(([key])=>key!=='v');
+    const pages = entries.length ? entries : Object.keys(tables).map(key=>[key,'0']);
+    if (pages.length > Object.keys(tables).length) throw new Error('Yêu cầu không hợp lệ.');
+    const results = await Promise.all(pages.map(async ([key,value])=>{
+      const offset = Number(value);
+      if (!Object.hasOwn(tables,key) || !Number.isSafeInteger(offset) || offset<0) throw new Error('Trang không hợp lệ.');
+      const size = 250;
+      const {data,error,count} = await tables[key]().range(offset,offset+size-1);
+      if (error) throw error;
+      if (!Array.isArray(data) || !Number.isSafeInteger(count) || count<0) throw new Error('Không xác minh được số dòng.');
+      return [key,{rows:data,total:count}];
     }));
-    const inventoryRows = (inventories.data || []).map((row: any) => ({ ...row, patient_items: snapshots.get(row.id) || [] }));
-    return ok({ session, settings: settings.data, departments: departments.data, staff: staff.data, items: items.data, packages: packages.data, packageItems: packageItems.data, patients: patients.data, stock: stockRows, transactions: transactions.data, losses: losses.data, issues: issues.data, collections: collections.data, inventories: inventoryRows, summary });
+    const response = ok({session,pages:Object.fromEntries(results)});
+    response.headers.set('Cache-Control','private, no-store');
+    return response;
   } catch (error) { return fail(error); }
 }

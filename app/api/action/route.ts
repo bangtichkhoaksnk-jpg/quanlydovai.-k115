@@ -6,8 +6,23 @@ import { fail, ok } from '@/lib/http';
 
 type Line = { itemId: string; quantity: number; returnedQty?: number };
 
+// Compare-and-swap prevents concurrent additions from overwriting each other.
+async function incrementIssued(s:any,current:any,delta:number) {
+  let quantity=Number(current.quantity);
+  for(let attempt=0;attempt<5;attempt++){
+    const result=await s.from('issue_items').update({quantity:quantity+delta})
+      .eq('id',current.id).eq('quantity',quantity).select('id').maybeSingle();
+    if(result.error || result.data) return result;
+    const fresh=await s.from('issue_items').select('quantity').eq('id',current.id).single();
+    if(fresh.error) return fresh;
+    quantity=Number(fresh.data.quantity);
+  }
+  throw new Error('Kho đã trừ nhưng phiếu vừa thay đổi. Cần đối chiếu trước khi cấp tiếp.');
+}
+
 async function audit(user: string, action: string, entity: string, entityId = '', detail = '') {
-  await db().from('audit_logs').insert({ user_name: user, action, entity, entity_id: entityId, detail });
+  const {error}=await db().from('audit_logs').insert({ user_name: user, action, entity, entity_id: entityId, detail });
+  if (error) throw new Error('Dữ liệu chính đã lưu nhưng chưa ghi được nhật ký. Hãy đối chiếu trước khi nhập lại.');
 }
 
 function auditLater(user: string, action: string, entity: string, entityId = '', detail = '') {
@@ -199,6 +214,7 @@ export async function POST(request: Request) {
         throw error;
       }
 
+      try {
       if (!slipData) {
         const slipNo = 'CP-' + Date.now().toString(36).toUpperCase();
         const slip = await s.from('issue_slips').insert({
@@ -227,7 +243,7 @@ export async function POST(request: Request) {
         const updates = issueRows.flatMap(line => {
           const current = (oldItems.data || []).find((item: any) => item.item_id === line.item_id);
           if (!current) { inserts.push(line); return []; }
-          return [s.from('issue_items').update({ quantity: Number(current.quantity) + line.quantity }).eq('id', current.id)];
+          return [incrementIssued(s,current,line.quantity)];
         });
         const updateResults = await Promise.all(updates);
         const updateError = updateResults.find(result => result.error)?.error;
@@ -246,6 +262,9 @@ export async function POST(request: Request) {
         slipData!.slip_no,
       );
       return ok({ slipNo: slipData.slip_no, appended, reAdmitted: wasDischarged, itemCount: lines.length });
+      } catch {
+        throw new Error('Kho đã trừ nhưng chưa xác nhận đủ chi tiết cấp phát. Không nhập lại. Hãy đối chiếu giao dịch kho với phiếu '+(slipData?.slip_no||'mới')+'.');
+      }
     }
     if (action === 'emergencyIssue') {
       if (!body.date || !body.patientId || !body.performedBy) throw new Error('Vui lòng chọn ngày cấp, bệnh nhân và nhân viên cấp.');
@@ -278,7 +297,7 @@ export async function POST(request: Request) {
         collection_date: body.date,
         collector: String(body.collector).trim(),
         deliverer: body.deliverer,
-        discharged: Boolean(body.discharged),
+        discharged: false,
         note: body.note,
         image_url: body.imageUrl || null,
       }).select().single();
@@ -294,16 +313,22 @@ export async function POST(request: Request) {
         resolution: body.resolution,
         recorder: session.fullName,
       }));
-      const [detailResult, lossResult, dischargeResult] = await Promise.all([
-        collectionDetails.length ? s.from('collection_items').insert(collectionDetails) : Promise.resolve({ error: null }),
-        missing.length ? s.from('losses').insert(missing) : Promise.resolve({ error: null }),
-        body.discharged
-          ? s.from('patients').update({ status: 'DISCHARGED', discharge_date: body.date, updated_at: new Date().toISOString() }).eq('id', patient.id)
-          : Promise.resolve({ error: null }),
-      ]);
-      if (detailResult.error) throw detailResult.error;
-      if (lossResult.error) throw lossResult.error;
-      if (dischargeResult.error) throw dischargeResult.error;
+      const partial = new Error('Phiếu thu gom '+collection.data.id+' chưa hoàn tất. Kiểm tra chi tiết và trạng thái ra viện trước khi nhập lại.');
+      if (collectionDetails.length) {
+        const result = await s.from('collection_items').insert(collectionDetails,{count:'exact'}).select('id');
+        if (result.error || result.count!==collectionDetails.length) throw partial;
+      }
+      if (missing.length) {
+        const result = await s.from('losses').insert(missing,{count:'exact'}).select('id');
+        if (result.error || result.count!==missing.length) throw partial;
+      }
+      if (body.discharged) {
+        const result = await s.from('patients').update({status:'DISCHARGED',discharge_date:body.date,updated_at:new Date().toISOString()})
+          .eq('id',patient.id).eq('status','ACTIVE').select('id').single();
+        if (result.error) throw partial;
+        const confirmed = await s.from('collections').update({discharged:true}).eq('id',collection.data.id).select('id').single();
+        if (confirmed.error) throw partial;
+      }
       auditLater(session.fullName, 'THU_GOM_RA_VIEN', 'PATIENT', patient.id, 'Thiếu ' + missing.length + ' loại');
       return ok({
         lossCount: missing.length,
@@ -352,23 +377,25 @@ export async function POST(request: Request) {
     }
 
     if (action === 'saveInventory') {
-      const activeQuery = s.from('patients').select('id').eq('status','ACTIVE');
+      const activeQuery = s.from('patients').select('id',{count:'exact',head:true}).eq('status','ACTIVE');
       const patientResult = body.scope === 'DEPARTMENT' ? await activeQuery.eq('department_id', body.departmentId) : await activeQuery;
       if (patientResult.error) throw patientResult.error;
-      const inv = await s.from('inventories').insert({ department_id: body.scope === 'DEPARTMENT' ? body.departmentId : null, scope: body.scope, performed_by: body.performedBy, patient_count: patientResult.data.length, note: body.note }).select().single();
+      if (patientResult.count==null) throw new Error('Chưa đếm được số bệnh nhân.');
+      if (!Array.isArray(body.items) || !body.items.length || body.items.some((x:any)=>!x.itemId || ![x.expectedQty,x.actualQty].every(n=>Number.isFinite(Number(n)) && Number(n)>=0))) throw new Error('Kiểm tra lại chi tiết kiểm kê.');
+      const inv = await s.from('inventories').insert({ department_id: body.scope === 'DEPARTMENT' ? body.departmentId : null, scope: body.scope, performed_by: body.performedBy, patient_count: patientResult.count, note: body.note }).select().single();
       if (inv.error) throw inv.error;
       const rows = body.items.map((x: any) => ({ inventory_id: inv.data.id, item_id: x.itemId, expected_qty: Number(x.expectedQty), actual_qty: Number(x.actualQty) }));
-      const details = await s.from('inventory_items').insert(rows); if (details.error) throw details.error;
+      const details = await s.from('inventory_items').insert(rows); if (details.error) throw new Error('Đã tạo phiếu kiểm kê '+inv.data.id+' nhưng chưa lưu đủ chi tiết. Kiểm tra trước khi nhập lại.');
       await audit(session.fullName, 'KIEM_KE_CHI_TIET', 'INVENTORY', inv.data.id, JSON.stringify(body.patientItems || []));
       auditLater(session.fullName, 'KIEM_KE', 'INVENTORY', inv.data.id, body.scope);
-      return ok({ patientCount: patientResult.data.length });
+      return ok({ patientCount: patientResult.count });
     }
 
     if (action === 'updateInventory') {
       if (!body.inventoryId || !Array.isArray(body.items) || !body.items.length) throw new Error('Thiếu chi tiết kiểm kê cần sửa.');
       for (const row of body.items) {
         if (!row.id || Number(row.expectedQty) < 0 || Number(row.actualQty) < 0) throw new Error('Số lượng kiểm kê không hợp lệ.');
-        const updated = await s.from('inventory_items').update({ expected_qty: Number(row.expectedQty), actual_qty: Number(row.actualQty) }).eq('id', row.id).eq('inventory_id', body.inventoryId);
+        const updated = await s.from('inventory_items').update({ expected_qty: Number(row.expectedQty), actual_qty: Number(row.actualQty) }).eq('id', row.id).eq('inventory_id', body.inventoryId).select('id').single();
         if (updated.error) throw updated.error;
       }
       await audit(session.fullName, 'SUA_KIEM_KE', 'INVENTORY', body.inventoryId, JSON.stringify(body.items));
@@ -401,7 +428,7 @@ export async function POST(request: Request) {
     }
     if (action === 'savePackageItems') {
       if (!body.packageId) throw new Error('Chưa chọn gói cấp phát.');
-      const disabled = await s.from('issue_package_items').update({ active:false }).eq('package_id',body.packageId); if (disabled.error) throw disabled.error;
+      // The form submits every item with an explicit active flag. Use one atomic upsert.
       const rows = (body.items||[]).map((x:any)=>({package_id:body.packageId,item_id:x.itemId,quantity:Math.max(0,Number(x.quantity)),active:Boolean(x.active)}));
       if (rows.length) { const result=await s.from('issue_package_items').upsert(rows,{onConflict:'package_id,item_id'}); if(result.error)throw result.error; }
       return ok(true);
